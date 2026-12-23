@@ -16,7 +16,9 @@ def run(*a):
 tree = run("cargo", "tree", "--locked", "--offline", "-e", "normal,build",
            "--target", "x86_64-unknown-linux-gnu", "--prefix", "none", "-f", "{p}")
 used = {tuple(l.split()[:2]) for l in tree.splitlines() if l.strip()}
-meta = json.loads(run("cargo", "metadata", "--locked", "--offline", "--format-version", "1"))
+# filtered like the tree: offline, cargo has only the crates a Linux build downloaded
+meta = json.loads(run("cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+                      "--filter-platform", "x86_64-unknown-linux-gnu"))
 pkgs = sorted((p for p in meta["packages"] if (p["name"], "v" + p["version"]) in used and p["source"]),
               key=lambda p: (p["name"], p["version"]))
 assert len(pkgs) > 50, f"only {len(pkgs)} crates found"
