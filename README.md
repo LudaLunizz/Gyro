@@ -13,12 +13,15 @@ Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, 3MF colour groups an
 ## Use
 
     gyro [FILE]                        open a file (or press Open…)
+    gyro FOLDER                        show every 3D file in the folder as a tile (the folder view)
     gyro --check FILE...               read files without a window; prints triangles, size, volume and area, exit 1 if one fails
     gyro --thumbnail FILE OUT.png N    write an N×N picture of the model (what Files uses)
 
 Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click to reset the view.
 
 Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped). 1, 2 and 3 show the front, right side and top; 0 goes back to the start view. 5 switches to a flat view without perspective (true shapes, good with 1, 2 and 3) and back. G hides and shows the floor grid: squares of 1, 2 or 5 times a power of ten in the file's units, the size shown in the top bar, on the level of the model's lowest point. A hides and shows the X, Y, Z sign in the bottom-left corner, which shows which way the file's axes point (X red, Y green, Z blue). E draws the sharp edges (faces meeting at more than 30°) and the rims of holes as thin dark lines. "Save picture…" in the top bar saves the view as it is on screen to a PNG, by default next to the model with its name. C cuts the model level with the floor, halfway up, so its inside shows in orange; ↑ and ↓ move the cut, and the top bar says its height. The inside is told by which way the faces are wound, so a file wound inside out shows orange on the outside.
+
+Folder view: `gyro FOLDER`, a folder dropped on the window, Open With → Gyro on a folder in Files, or F in the viewer (the open file's folder) shows every 3D file in the folder as a tile with its picture, in the same order as ← and →. Drag a tile to turn its model right there; double-click a tile to open it, and F goes back to the folder and back again. Only the tile being turned reads its model, and the pictures are drawn one at a time, so a folder of big files stays light on memory.
 
 When the open file changes on disk (saved again in SolidCraft, a slicer or Blender), Gyro reads it again and keeps the view.
 
