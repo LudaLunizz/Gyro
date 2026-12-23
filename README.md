@@ -49,3 +49,5 @@ FBX, .blend and .abc files get no icon, because Blender is not visible in the sa
 Copyright © 2026 LudaLunizz.
 
 Gyro is licensed under the GNU General Public License v3.0 only (GPL-3.0-only, see [LICENSE](LICENSE)).
+
+Contact: hello@ludalunizz.com.
