@@ -17,6 +17,12 @@ type M4 = [f32; 16]; // column-major, as OpenGL wants it
 /// Err("") means the open dialog was cancelled.
 type Loaded = Result<(load::Mesh, String), String>;
 
+/// The viewer's background, top and bottom: a soft studio gradient, light enough that black
+/// materials still stand out. Thumbnails get it too (`backdrop`).
+const BG: [[u8; 3]; 2] = [[82, 86, 94], [38, 40, 44]];
+/// Files draws a checkerboard behind see-through thumbnails; covering 55% of it with the
+/// background leaves the blocks visible at 45%.
+const BACKDROP: f32 = 0.55;
 const FOV: f32 = 0.8; // vertical, radians
 const HOME: View = View {
     yaw: -0.6,
@@ -106,8 +112,25 @@ fn thumbnail(src: &Path, out: &Path, size: &Path) -> Result<(), String> {
             (None, Err(e)) => return Err(e),
         },
     };
-    img.save_with_format(out, image::ImageFormat::Png)
+    backdrop(img.into_rgba8())
+        .save_with_format(out, image::ImageFormat::Png)
         .map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// `img` over the viewer's background at `BACKDROP` opacity (straight alpha, as PNG stores it).
+fn backdrop(mut img: image::RgbaImage) -> image::RgbaImage {
+    let h = img.height() as f32;
+    for (_, y, p) in img.enumerate_pixels_mut() {
+        let t = (y as f32 + 0.5) / h;
+        let a = p[3] as f32 / 255.0;
+        let k = BACKDROP * (1.0 - a); // the background's share of this pixel
+        for c in 0..3 {
+            let bg = BG[0][c] as f32 + (BG[1][c] as f32 - BG[0][c] as f32) * t;
+            p[c] = ((p[c] as f32 * a + bg * k) / (a + k)).round() as u8;
+        }
+        p[3] = ((a + k) * 255.0).round() as u8;
+    }
+    img
 }
 
 #[derive(Clone, Copy)]
@@ -241,8 +264,7 @@ impl eframe::App for Gyro {
 
         egui::CentralPanel::default().show(ui, |ui| {
             let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-            // a soft studio gradient, light enough that black materials still stand out
-            let (top, bottom) = (Color32::from_rgb(82, 86, 94), Color32::from_rgb(38, 40, 44));
+            let [top, bottom] = BG.map(|[r, g, b]| Color32::from_rgb(r, g, b));
             let mut bg = egui::Mesh::default();
             for (p, c) in [
                 (rect.left_top(), top),
@@ -523,6 +545,20 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backdrop_covers_the_clear_part_and_keeps_the_model() {
+        let red = image::Rgba([200, 30, 30, 255]);
+        let mut img = image::RgbaImage::new(4, 4);
+        img.put_pixel(1, 1, red);
+        img.put_pixel(2, 2, image::Rgba([200, 30, 30, 128]));
+        let out = backdrop(img);
+        assert_eq!(out.get_pixel(1, 1), &red, "the model stays as drawn");
+        assert_eq!(out.get_pixel(0, 0)[3], 140, "55% over the file manager's checkerboard");
+        assert!(out.get_pixel(0, 0)[2] > out.get_pixel(0, 3)[2] + 20, "lighter at the top");
+        let edge = out.get_pixel(2, 2);
+        assert!(edge[3] > 128 && edge[3] < 255 && edge[0] > 140, "{edge:?}");
+    }
 
     #[test]
     fn home_view_fits_the_model_and_keeps_z_up() {
