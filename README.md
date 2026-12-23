@@ -24,8 +24,23 @@ When the open file changes on disk (saved again in SolidCraft, a slicer or Blend
 
 Sizes: STL, CAD and SolidCraft files in mm, 3MF in its own unit, glTF in metres, the others in the file's own numbers.
 
+## Download
+
+Prebuilt for x86_64 Linux with glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+, Fedora 36+). From the [latest release](https://github.com/LudaLunizz/Gyro/releases/latest), download the `gyro-…-x86_64-linux.tar.gz` file and `SHA256SUMS.txt` into one folder, then run in that folder:
+
+    sha256sum -c SHA256SUMS.txt
+    tar -xzf gyro-*-x86_64-linux.tar.gz
+    cd gyro-*-x86_64-linux
+    packaging/install.sh
+
+The archive holds the source, the binary at `target/release/gyro` and `THIRD-PARTY-NOTICES.txt`. Then do the file icon step below.
+
 ## Build and install
 
+From source (Rust 1.95 or newer, a C++ compiler):
+
+    git clone https://github.com/LudaLunizz/Gyro
+    cd Gyro
     cargo build --release
     packaging/install.sh
 
@@ -33,7 +48,7 @@ Sizes: STL, CAD and SolidCraft files in mm, 3MF in its own unit, glTF in metres,
 
 GNOME prefers apps in `~/.local/share/applications` when a file type has no default app set, so Gyro becomes the default for those types. Set the defaults you want to keep first, for example `gio mime model/stl io.tangencylabs.solidcraft.desktop`.
 
-File icons need one more step. Files runs thumbnailers in a sandbox that sees only `/usr`, so the binary must also be in `/usr/local/bin`. Run this from the repo folder after every rebuild, then restart Files (`nautilus -q`):
+File icons need one more step. Files runs thumbnailers in a sandbox that sees only `/usr`, so the binary must also be in `/usr/local/bin`. Run this from the repo (or unpacked archive) folder after every install or rebuild, then restart Files (`nautilus -q`):
 
     pkexec install -m 755 "$PWD/target/release/gyro" /usr/local/bin/gyro
 
