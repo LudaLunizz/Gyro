@@ -8,7 +8,6 @@ publish = false
 
 [dependencies]
 bytemuck = "1"
-# OpenGL (glow) instead of eframe's default wgpu: GL lands on the RX 5700 XT here, and it builds faster
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "accesskit", "default_fonts", "wayland", "x11"] }
 gltf = { version = "1.4.1", default-features = false, features = ["utils", "extensions"] }
 # PNG thumbnails; eframe already builds it with the same features
