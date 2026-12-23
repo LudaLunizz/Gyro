@@ -62,6 +62,69 @@ impl Mesh {
     pub fn size(&self) -> [f32; 3] {
         [0, 1, 2].map(|a| self.max[a] - self.min[a])
     }
+
+    /// Volume, surface area and holes, in the file's units. Corners are matched by position, as
+    /// many files repeat a corner for each triangle.
+    // shortcut: an edge shared by 3+ triangles counts as closed, and a model that cuts through
+    // itself gets a wrong volume; upgrade if printers' checks need those
+    pub fn measure(&self) -> Measure {
+        let mut ids = HashMap::with_capacity(self.pos.len());
+        let weld: Vec<u32> = (self.pos.iter())
+            .map(|p| {
+                let n = ids.len() as u32;
+                *ids.entry(p.map(f32::to_bits)).or_insert(n)
+            })
+            .collect();
+        drop(ids);
+        let (mut volume, mut area) = (0.0f64, 0.0f64);
+        let mut edges = Vec::with_capacity(self.idx.len());
+        for t in self.idx.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| self.pos[i as usize].map(f64::from));
+            let x = |u: [f64; 3], v: [f64; 3]| {
+                [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+            };
+            let bc = x(b, c);
+            volume += (a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2]) / 6.0;
+            let n = x([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            area += (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() / 2.0;
+            let w = t.map(|i| weld[i as usize] as u64);
+            for (p, q) in [(w[0], w[1]), (w[1], w[2]), (w[2], w[0])] {
+                if p != q {
+                    edges.push(p.min(q) << 32 | p.max(q));
+                }
+            }
+        }
+        edges.sort_unstable();
+        let open_edges = edges.chunk_by(|a, b| a == b).filter(|e| e.len() == 1).count();
+        Measure {
+            volume: volume.abs(), // a model turned inside out comes out negative
+            area,
+            open_edges,
+        }
+    }
+}
+
+pub struct Measure {
+    /// Only right when `open_edges` is 0.
+    pub volume: f64,
+    pub area: f64,
+    /// Edges only one triangle has: the rims of holes.
+    pub open_edges: usize,
+}
+
+impl Measure {
+    pub fn text(&self, unit: &str) -> String {
+        let (sq, cube) = if unit.is_empty() {
+            (String::new(), String::new())
+        } else {
+            (format!(" {unit}²"), format!(" {unit}³"))
+        };
+        let area = format!("area {:.2}{sq}", self.area);
+        match self.open_edges {
+            0 => format!("volume {:.2}{cube}   {area}", self.volume),
+            n => format!("not closed: {n} open edges   {area}"),
+        }
+    }
 }
 
 pub fn load(path: &Path) -> Result<Mesh, String> {
@@ -1760,6 +1823,26 @@ pub fn saved_preview(path: &Path) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn measure_finds_volume_area_and_holes() {
+        // a 2 mm cube with every triangle on its own corners, as in STL
+        let faces = [
+            [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4],
+            [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
+        ];
+        let corner = |i: u32| [i & 1, i >> 1 & 1, i >> 2 & 1].map(|b| b as f32 * 2.0 + 10.0);
+        let mut m = Mesh::new(true, "mm");
+        m.pos = faces.iter().flatten().map(|&i| corner(i)).collect();
+        m.idx = (0..36).collect();
+        let k = m.measure();
+        assert!((k.volume - 8.0).abs() < 1e-9 && (k.area - 24.0).abs() < 1e-9);
+        assert_eq!(k.open_edges, 0);
+        assert_eq!(k.text("mm"), "volume 8.00 mm³   area 24.00 mm²");
+        m.idx.truncate(33); // one triangle gone: a hole with 3 edges
+        assert_eq!(m.measure().open_edges, 3);
+        assert_eq!(m.measure().text(""), "not closed: 3 open edges   area 22.00");
+    }
 
     #[test]
     fn stl_binary_and_text() {

@@ -23,6 +23,7 @@ pub fn thumbnail(m: &Mesh, size: u32) -> image::RgbaImage {
         max: m.max,
         unit: "",
         z_up: m.z_up,
+        measure: String::new(),
     };
     let (mv, proj) = matrices(&HOME, &s, 1.0);
     let eye: Vec<[f32; 3]> = m.pos.iter().map(|&p| xform(&mv, p, 1.0)).collect();

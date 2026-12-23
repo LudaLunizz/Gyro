@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 type M4 = [f32; 16]; // column-major, as OpenGL wants it
 /// The file, its time when reading began and what came of reading it; None when the open dialog
 /// was closed.
-type Loaded = Option<(PathBuf, Option<SystemTime>, Result<load::Mesh, String>)>;
+type Loaded = Option<(PathBuf, Option<SystemTime>, Result<(load::Mesh, load::Measure), String>)>;
 
 /// The viewer's background, top and bottom: a soft studio gradient, light enough that black
 /// materials still stand out. Thumbnails get it too (`backdrop`).
@@ -49,13 +49,14 @@ fn main() -> eframe::Result {
                 Ok(m) => {
                     let s = m.size();
                     println!(
-                        "{:<5} {:>9} triangles  {:.2} x {:.2} x {:.2} {}  {}{}",
+                        "{:<5} {:>9} triangles  {:.2} x {:.2} x {:.2} {}  {}  {}{}",
                         if m.note.is_empty() { "ok" } else { "part" },
                         m.idx.len() / 3,
                         s[0],
                         s[1],
                         s[2],
                         m.unit,
+                        m.measure().text(m.unit),
                         p.display(),
                         if m.note.is_empty() { String::new() } else { format!("  ({})", m.note) }
                     );
@@ -159,6 +160,8 @@ struct Shown {
     max: [f32; 3],
     unit: &'static str,
     z_up: bool,
+    /// Volume and area, or the holes (`load::Measure::text`).
+    measure: String,
 }
 
 struct Gyro {
@@ -206,7 +209,10 @@ impl Gyro {
                 let p = std::path::absolute(&p).unwrap_or(p);
                 // taken first, so a save during the read leaves a newer time and is read too
                 let time = modified(&p);
-                let read = load::load(&p);
+                let read = load::load(&p).map(|m| {
+                    let k = m.measure();
+                    (m, k)
+                });
                 (p, time, read)
             });
             let _ = tx.send(msg);
@@ -229,7 +235,7 @@ impl Gyro {
             .to_string_lossy()
             .into_owned();
         match read {
-            Ok(mut m) => {
+            Ok((mut m, k)) => {
                 // the same file read again keeps the view; another one starts from home
                 if self.shown.as_ref().is_none_or(|s| s.path != path) {
                     self.view = HOME;
@@ -243,6 +249,7 @@ impl Gyro {
                     max: m.max,
                     unit: m.unit,
                     z_up: m.z_up,
+                    measure: k.text(m.unit),
                 });
                 self.error = std::mem::take(&mut m.note);
                 self.gpu.lock().unwrap().pending = Some(m);
@@ -296,8 +303,8 @@ impl eframe::App for Gyro {
                 if let Some(s) = &self.shown {
                     let z = [0, 1, 2].map(|a| s.max[a] - s.min[a]);
                     ui.label(format!(
-                        "{}   {} triangles   {:.2} × {:.2} × {:.2} {}",
-                        s.name, s.tris, z[0], z[1], z[2], s.unit
+                        "{}   {} triangles   {:.2} × {:.2} × {:.2} {}   {}",
+                        s.name, s.tris, z[0], z[1], z[2], s.unit, s.measure
                     ));
                 }
                 if self.rx.is_some() {
@@ -307,7 +314,9 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · arrow keys: other files");
+                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · arrow keys: other files";
+                    // cut short (full text on hover) when the file's numbers need the room
+                    ui.add(egui::Label::new(egui::RichText::new(help).weak()).truncate());
                 });
             });
         });
@@ -687,6 +696,7 @@ mod tests {
             max: [2.0, 4.0, 6.0],
             unit: "mm",
             z_up: true,
+            measure: String::new(),
         };
         let (mv, proj) = matrices(&HOME, &s, 1.5);
         let c = mul(&proj, &mv);
@@ -725,6 +735,7 @@ mod tests {
             max: [1.0; 3],
             unit: "mm",
             z_up: true,
+            measure: String::new(),
         };
         let eye_z = |k: Key, p: [f32; 3]| {
             let &(_, yaw, pitch) = VIEWS.iter().find(|v| v.0 == k).unwrap();
