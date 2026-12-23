@@ -13,7 +13,7 @@ Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, VRML/X3D materials a
 ## Use
 
     gyro [FILE]                        open a file (or press Open…)
-    gyro --check FILE...               read files without a window; prints triangles and size, exit 1 if one fails
+    gyro --check FILE...               read files without a window; prints triangles, size, volume and area, exit 1 if one fails
     gyro --thumbnail FILE OUT.png N    write an N×N picture of the model (what Files uses)
 
 Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click to reset the view.
@@ -21,6 +21,8 @@ Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click
 Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped). 1, 2 and 3 show the front, right side and top; 0 goes back to the start view.
 
 When the open file changes on disk (saved again in SolidCraft, a slicer or Blender), Gyro reads it again and keeps the view.
+
+The top bar shows the volume and surface area. A model with holes says "not closed" and how many open edges it has, as its volume would be wrong. Edges shared by three or more triangles and parts that cut through each other are not checked.
 
 Sizes: STL, CAD and SolidCraft files in mm, 3MF in its own unit, glTF in metres, the others in the file's own numbers.
 
