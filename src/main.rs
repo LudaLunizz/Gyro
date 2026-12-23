@@ -177,6 +177,8 @@ struct Gyro {
     flat: bool,
     /// The floor grid (key G).
     grid: bool,
+    /// The X, Y, Z sign in the corner (key A).
+    axes: bool,
 }
 
 impl Gyro {
@@ -191,6 +193,7 @@ impl Gyro {
             view: HOME,
             flat: false,
             grid: true,
+            axes: true,
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, Some(f));
@@ -295,6 +298,9 @@ impl eframe::App for Gyro {
         if ctx.input(|i| i.key_pressed(Key::G)) {
             self.grid = !self.grid;
         }
+        if ctx.input(|i| i.key_pressed(Key::A)) {
+            self.axes = !self.axes;
+        }
         // the file saved again (by SolidCraft, a slicer, Blender, ...): read it again
         // shortcut: only the file itself is watched, not its .mtl or .bin; upgrade if those change alone
         if self.rx.is_none()
@@ -330,7 +336,7 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · arrow keys: other files";
+                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · A: axes · arrow keys: other files";
                     // cut short (full text on hover) when the file's numbers need the room
                     ui.add(egui::Label::new(egui::RichText::new(help).weak()).truncate());
                 });
@@ -364,7 +370,7 @@ impl eframe::App for Gyro {
                 return;
             };
             let aspect = rect.aspect_ratio();
-            let (flat, grid) = (self.flat, self.grid);
+            let (flat, grid, axes) = (self.flat, self.grid, self.axes);
             let v = &mut self.view;
             let d = resp.drag_delta();
             if resp.dragged_by(PointerButton::Primary) {
@@ -384,6 +390,15 @@ impl eframe::App for Gyro {
                 *v = HOME;
             }
             let (mv, proj) = matrices(v, s, aspect, flat);
+            if axes {
+                let o = rect.left_bottom() + Vec2::new(40.0, -40.0);
+                for (k, dir) in screen_axes(&mv) {
+                    let c = [(230, 80, 80), (110, 200, 90), (90, 140, 240)][k];
+                    let c = Color32::from_rgb(c.0, c.1, c.2);
+                    ui.painter().line_segment([o, o + dir * 28.0], (2.0, c));
+                    ui.painter().text(o + dir * 38.0, Align2::CENTER_CENTER, ["X", "Y", "Z"][k], FontId::proportional(12.0), c);
+                }
+            }
             let gpu = self.gpu.clone();
             let paint = egui_glow::CallbackFn::new(move |_, painter| {
                 gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, flat, grid)
@@ -439,6 +454,15 @@ fn grid(min: [f32; 3], max: [f32; 3], z_up: bool) -> Vec<[f32; 3]> {
         ends.extend([at(lo[0], y), at(hi[0], y)]);
     }
     ends
+}
+
+/// Where the file's X, Y and Z point on screen (y down, as egui draws, length 1 when the axis lies
+/// flat on the screen), farthest first so the nearest is drawn on top.
+fn screen_axes(mv: &M4) -> [(usize, Vec2); 3] {
+    let scale = (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt(); // mv scales evenly
+    let mut a = [0, 1, 2].map(|k| (k, Vec2::new(mv[k * 4], -mv[k * 4 + 1]) / scale, mv[k * 4 + 2]));
+    a.sort_by(|p, q| p.2.total_cmp(&q.2));
+    a.map(|(k, d, _)| (k, d))
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {
@@ -898,6 +922,29 @@ mod tests {
         assert_eq!(nearest(Key::Num1), [0., -1., 0.], "front = the -Y side of a Z-up model");
         assert_eq!(nearest(Key::Num2), [1., 0., 0.], "right side = +X");
         assert_eq!(nearest(Key::Num3), [0., 0., 1.], "top = +Z");
+    }
+
+    #[test]
+    fn axes_point_where_the_view_shows_them() {
+        let s = Shown {
+            name: String::new(),
+            path: PathBuf::new(),
+            tris: 0,
+            min: [-1.0; 3],
+            max: [1.0; 3],
+            unit: "mm",
+            z_up: true,
+            measure: String::new(),
+        };
+        let front = View { yaw: 0.0, pitch: 0.0, ..HOME };
+        let a = screen_axes(&matrices(&front, &s, 1.0, false).0);
+        let dir = |k| a.iter().find(|p| p.0 == k).unwrap().1;
+        assert!((dir(0) - Vec2::new(1.0, 0.0)).length() < 1e-5, "front: X to the right");
+        assert!((dir(2) - Vec2::new(0.0, -1.0)).length() < 1e-5, "front: Z up (egui y is down)");
+        assert!(dir(1).length() < 1e-5, "front: Y points into the screen");
+        assert_eq!(a[0].0, 1, "Y points away, so it is drawn first, under the others");
+        let home = screen_axes(&matrices(&HOME, &s, 1.0, false).0);
+        assert!(home.iter().all(|p| p.1.length() > 0.2), "the start view shows all three");
     }
 
     #[test]

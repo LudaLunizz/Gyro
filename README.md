@@ -18,7 +18,7 @@ Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, VRML/X3D materials a
 
 Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click to reset the view.
 
-Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped). 1, 2 and 3 show the front, right side and top; 0 goes back to the start view. 5 switches to a flat view without perspective (true shapes, good with 1, 2 and 3) and back. G hides and shows the floor grid: squares of 1, 2 or 5 times a power of ten in the file's units, the size shown in the top bar, on the level of the model's lowest point.
+Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped). 1, 2 and 3 show the front, right side and top; 0 goes back to the start view. 5 switches to a flat view without perspective (true shapes, good with 1, 2 and 3) and back. G hides and shows the floor grid: squares of 1, 2 or 5 times a power of ten in the file's units, the size shown in the top bar, on the level of the model's lowest point. A hides and shows the X, Y, Z sign in the bottom-left corner, which shows which way the file's axes point (X red, Y green, Z blue).
 
 When the open file changes on disk (saved again in SolidCraft, a slicer or Blender), Gyro reads it again and keeps the view.
 
