@@ -179,6 +179,8 @@ struct Gyro {
     grid: bool,
     /// The X, Y, Z sign in the corner (key A).
     axes: bool,
+    /// The section cut (key C), as a share of the model's height from its bottom; None when off.
+    cut: Option<f32>,
 }
 
 impl Gyro {
@@ -194,6 +196,7 @@ impl Gyro {
             flat: false,
             grid: true,
             axes: true,
+            cut: None,
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, Some(f));
@@ -301,6 +304,15 @@ impl eframe::App for Gyro {
         if ctx.input(|i| i.key_pressed(Key::A)) {
             self.axes = !self.axes;
         }
+        if ctx.input(|i| i.key_pressed(Key::C)) {
+            self.cut = self.cut.xor(Some(0.5));
+        }
+        if let Some(c) = &mut self.cut {
+            let step = ctx.input(|i| {
+                i.key_pressed(Key::ArrowUp) as i32 - i.key_pressed(Key::ArrowDown) as i32
+            });
+            *c = (*c + step as f32 * 0.02).clamp(0.0, 1.0);
+        }
         // the file saved again (by SolidCraft, a slicer, Blender, ...): read it again
         // shortcut: only the file itself is watched, not its .mtl or .bin; upgrade if those change alone
         if self.rx.is_none()
@@ -324,8 +336,12 @@ impl eframe::App for Gyro {
                         true => format!("   grid {} {}", round_text(grid_step(s.min, s.max, s.z_up)), s.unit),
                         false => String::new(),
                     };
+                    let cut = match self.cut {
+                        Some(c) => format!("   cut at {} {:.2} {}", ["Y", "Z"][s.z_up as usize], -cut_plane(s, c)[3], s.unit),
+                        None => String::new(),
+                    };
                     ui.label(format!(
-                        "{}   {} triangles   {:.2} × {:.2} × {:.2} {}   {}{grid}",
+                        "{}   {} triangles   {:.2} × {:.2} × {:.2} {}   {}{grid}{cut}",
                         s.name, s.tris, z[0], z[1], z[2], s.unit, s.measure
                     ));
                 }
@@ -336,7 +352,7 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · A: axes · arrow keys: other files";
+                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · A: axes · C: cut, ↑ ↓ move it · ← →: other files";
                     // cut short (full text on hover) when the file's numbers need the room
                     ui.add(egui::Label::new(egui::RichText::new(help).weak()).truncate());
                 });
@@ -371,6 +387,7 @@ impl eframe::App for Gyro {
             };
             let aspect = rect.aspect_ratio();
             let (flat, grid, axes) = (self.flat, self.grid, self.axes);
+            let plane = self.cut.map_or([0.0; 4], |c| cut_plane(s, c));
             let v = &mut self.view;
             let d = resp.drag_delta();
             if resp.dragged_by(PointerButton::Primary) {
@@ -401,7 +418,7 @@ impl eframe::App for Gyro {
             }
             let gpu = self.gpu.clone();
             let paint = egui_glow::CallbackFn::new(move |_, painter| {
-                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, flat, grid)
+                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, flat, grid, plane)
             });
             ui.painter().add(egui::PaintCallback {
                 rect,
@@ -439,8 +456,9 @@ fn grid(min: [f32; 3], max: [f32; 3], z_up: bool) -> Vec<[f32; 3]> {
     let step = grid_step(min, max, z_up);
     let lo = [a, b].map(|k| (min[k] / step).floor() as i64 - 2);
     let hi = [a, b].map(|k| (max[k] / step).ceil() as i64 + 2);
-    // a hair under the model, so its bottom face hides the lines under it
-    let floor = min[up] - step * 1e-3;
+    // a hair under the model, so its bottom face hides the lines under it (also seen from inside,
+    // through the section cut, where 5e-3 was still too close for the depth buffer)
+    let floor = min[up] - step * 2e-2;
     let at = |x: i64, y: i64| {
         let mut p = [floor; 3];
         (p[a], p[b]) = (x as f32 * step, y as f32 * step);
@@ -463,6 +481,16 @@ fn screen_axes(mv: &M4) -> [(usize, Vec2); 3] {
     let mut a = [0, 1, 2].map(|k| (k, Vec2::new(mv[k * 4], -mv[k * 4 + 1]) / scale, mv[k * 4 + 2]));
     a.sort_by(|p, q| p.2.total_cmp(&q.2));
     a.map(|(k, d, _)| (k, d))
+}
+
+/// The section cut as a plane in file units: (normal, -height), positive above the cut, where the
+/// model is not drawn. `share` is the height from the model's bottom, 0 to 1.
+fn cut_plane(s: &Shown, share: f32) -> [f32; 4] {
+    let up = if s.z_up { 2 } else { 1 };
+    let mut p = [0.0; 4];
+    p[up] = 1.0;
+    p[3] = -(s.min[up] + share * (s.max[up] - s.min[up]));
+    p
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {
@@ -595,10 +623,13 @@ in vec4 a_col;
 in vec3 a_nrm;
 uniform mat4 u_mv;
 uniform mat4 u_proj;
+uniform vec4 u_plane; // the section cut in file units, 0 when off
 out vec3 v_eye;
 out vec3 v_nrm;
 out vec4 v_col;
+out float v_cut;
 void main() {
+    v_cut = dot(u_plane, vec4(a_pos, 1.0));
     vec4 e = u_mv * vec4(a_pos, 1.0);
     v_eye = e.xyz;
     v_nrm = mat3(u_mv) * a_nrm; // u_mv turns and scales evenly, so it carries normals too
@@ -613,9 +644,18 @@ precision highp float;
 in vec3 v_eye;
 in vec3 v_nrm;
 in vec4 v_col;
+in float v_cut;
 uniform float u_flat; // 1 in the flat view: the eye looks straight down -z everywhere
+uniform vec4 u_plane;
 out vec4 o_col;
 void main() {
+    if (v_cut > 0.0) discard; // above the section cut
+    // shortcut: the inside is told by the faces' winding, so a file wound inside out shows its
+    // outside in the cut colour; upgrade to a stencil cap if such files turn up
+    if (u_plane != vec4(0.0) && !gl_FrontFacing) {
+        o_col = vec4(0.85, 0.45, 0.25, 1.0); // the inside, seen through the cut
+        return;
+    }
     vec3 v = u_flat > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-v_eye);
     vec3 f = cross(dFdx(v_eye), dFdy(v_eye));
     if (dot(f, v) < 0.0) f = -f;
@@ -713,7 +753,7 @@ impl Gpu {
         }
     }
 
-    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4, flat: bool, grid: bool) {
+    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4, flat: bool, grid: bool, plane: [f32; 4]) {
         unsafe {
             if let Some(m) = self.pending.take() {
                 gl.bind_vertex_array(Some(self.vao));
@@ -785,6 +825,7 @@ impl Gpu {
                 gl.get_uniform_location(self.prog, "u_flat").as_ref(),
                 flat as i32 as f32,
             );
+            gl.uniform_4_f32_slice(gl.get_uniform_location(self.prog, "u_plane").as_ref(), &plane);
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
             if grid {
@@ -948,6 +989,26 @@ mod tests {
     }
 
     #[test]
+    fn section_cut_lies_level_at_its_share_of_the_height() {
+        let mut s = Shown {
+            name: String::new(),
+            path: PathBuf::new(),
+            tris: 0,
+            min: [0.0, 0.0, 10.0],
+            max: [1.0, 1.0, 30.0],
+            unit: "mm",
+            z_up: true,
+            measure: String::new(),
+        };
+        let side = |p: [f32; 4], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2] + p[3];
+        let p = cut_plane(&s, 0.25);
+        assert_eq!(p, [0.0, 0.0, 1.0, -15.0], "a quarter up from the bottom, along Z");
+        assert!(side(p, [0.5, 0.5, 16.0]) > 0.0 && side(p, [0.5, 0.5, 14.0]) < 0.0, "the top goes");
+        s.z_up = false;
+        assert_eq!(cut_plane(&s, 1.0), [0.0, 1.0, 0.0, -1.0], "Y-up files cut along Y; 1 cuts nothing off");
+    }
+
+    #[test]
     fn grid_squares_are_round_numbers_under_the_model() {
         let step = |w: f32| grid_step([0.0; 3], [w, w / 2.0, 7.0], true);
         assert_eq!(step(20.0), 2.0);
@@ -959,12 +1020,12 @@ mod tests {
         assert_eq!(texts, ["0.05", "0.0005", "0.1", "0.001", "2", "1000"]);
         let (min, max) = ([3.0, -1.0, 2.0], [9.0, 4.0, 5.0]);
         let ends = grid(min, max, true);
-        assert!(ends.iter().all(|p| p[2] < 2.0 && p[2] > 1.99), "on the floor, just under the model");
+        assert!(ends.iter().all(|p| p[2] < 2.0 && p[2] > 1.97), "on the floor, just under the model");
         let lo = ends.iter().fold([f32::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
         let hi = ends.iter().fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
         assert!(lo[0] < 3.0 && lo[1] < -1.0 && hi[0] > 9.0 && hi[1] > 4.0, "past the footprint");
         let y_up = grid([0.0; 3], [1.0, 3.0, 1.0], false);
-        assert!(y_up.iter().all(|p| p[1] < 0.0 && p[1] > -0.01), "Y-up files: floor is the lowest Y");
+        assert!(y_up.iter().all(|p| p[1] < 0.0 && p[1] > -0.03), "Y-up files: floor is the lowest Y");
     }
 
     #[test]
