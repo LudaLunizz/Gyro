@@ -1,0 +1,22 @@
+[package]
+name = "gyro"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "3D file viewer and thumbnailer: STL, 3MF, OBJ, PLY, glTF, OFF, AMF, 3DS, Collada, VRML/X3D; STEP, IGES, 3DM, USD, SolidCraft designs through SolidCraft; FBX, .blend, Alembic through Blender"
+publish = false
+
+[dependencies]
+bytemuck = "1"
+# OpenGL (glow) instead of eframe's default wgpu: GL lands on the RX 5700 XT here, and it builds faster
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "accesskit", "default_fonts", "wayland", "x11"] }
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "extensions"] }
+# PNG thumbnails; eframe already builds it with the same features
+image = { version = "0.25", default-features = false, features = ["png"] }
+# EXT_meshopt_compression glTFs: the official meshoptimizer decoder (C++)
+meshopt = "0.7"
+rfd = "0.18"
+roxmltree = "0.21"
+# not used in code: eframe without its defaults also drops winit's, and GNOME Wayland needs them for the title bar
+winit = "0.30.13"
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }

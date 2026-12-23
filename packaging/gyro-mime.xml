@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Copyright © 2026 LudaLunizz -->
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+
+<!-- 3D types shared-mime-info lacks, so file managers can offer Gyro and its thumbnails for them. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="model/step">
+    <comment>STEP CAD model</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.step"/>
+    <glob pattern="*.stp"/>
+    <magic priority="60"><match type="string" offset="0" value="ISO-10303-21;"/></magic>
+  </mime-type>
+  <mime-type type="model/x-off">
+    <comment>OFF 3D model</comment>
+    <sub-class-of type="text/plain"/>
+    <glob pattern="*.off"/>
+  </mime-type>
+  <mime-type type="application/x-amf">
+    <comment>AMF 3D printing model</comment>
+    <glob pattern="*.amf"/>
+  </mime-type>
+  <mime-type type="model/x3d+xml">
+    <comment>X3D 3D scene</comment>
+    <sub-class-of type="application/xml"/>
+    <glob pattern="*.x3d"/>
+  </mime-type>
+  <mime-type type="model/x-3dm">
+    <comment>Rhino 3D model</comment>
+    <glob pattern="*.3dm"/>
+  </mime-type>
+  <mime-type type="application/x-extension-fcstd">
+    <comment>FreeCAD document</comment>
+    <glob pattern="*.fcstd"/>
+  </mime-type>
+</mime-info>

@@ -1,0 +1,7 @@
+# File managers (Nautilus, Nemo, Thunar) run this for 3D files: %i is the file, %o the PNG to write,
+# %s its size. They run it in a sandbox that only sees /usr, hence the binary in /usr/local/bin.
+# FBX, .blend and Alembic are left out: they need Blender, which the sandbox cannot see.
+[Thumbnailer Entry]
+TryExec=/usr/local/bin/gyro
+Exec=/usr/local/bin/gyro --thumbnail %i %o %s
+MimeType=model/stl;model/x.stl-binary;model/x.stl-ascii;model/3mf;model/obj;model/x-ply;model/gltf-binary;model/gltf+json;model/x-off;application/x-amf;image/x-3ds;model/vnd.collada+xml;model/vrml;model/x3d+xml;model/step;model/iges;model/x-3dm;application/x-extension-fcstd;model/x-usd;model/vnd.usda;model/vnd.usdz+zip;application/x-solidcraft;application/x-solidcraft-part;application/x-solidcraft-assembly;

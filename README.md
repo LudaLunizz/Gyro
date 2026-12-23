@@ -1,0 +1,47 @@
+# Gyro
+
+A 3D file viewer for Linux, written in Rust (egui on OpenGL). It also draws the icons of 3D files in Files (Nautilus): each file shows a small picture of its model.
+
+## What it opens
+
+- **Read by Gyro itself:** STL, 3MF, OBJ (with MTL colours), PLY, glTF/GLB (also meshopt-compressed and quantized), OFF, AMF, 3DS, Collada DAE, VRML 2.0 WRL, X3D.
+- **Through SolidCraft** (`solidcraft-cli` must be installed): STEP/STP, IGES/IGS, Rhino 3DM, FreeCAD FCStd, USD/USDA/USDC/USDZ and SolidCraft designs (.sc, .scprt, .scasm, .solidcraft). A design with a feature SolidCraft cannot rebuild still opens as far as it gets, with a note in the top bar.
+- **Through Blender** (`blender` on PATH): FBX, .blend, Alembic .abc and Draco-compressed glTF.
+
+Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, VRML/X3D materials and SolidCraft body colours. Everything else is grey.
+
+## Use
+
+    gyro [FILE]                        open a file (or press Open…)
+    gyro --check FILE...               read files without a window; prints triangles and size, exit 1 if one fails
+    gyro --thumbnail FILE OUT.png N    write an N×N picture of the model (what Files uses)
+
+Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click to reset the view.
+
+Sizes: STL, CAD and SolidCraft files in mm, 3MF in its own unit, glTF in metres, the others in the file's own numbers.
+
+## Build and install
+
+    cargo build --release
+    packaging/install.sh
+
+`install.sh` puts `gyro` in `~/.local/bin`, adds Gyro to the app grid and to Open With, teaches the system the STEP, OFF, AMF, X3D, 3DM and FCStd file types, and installs the thumbnailer.
+
+GNOME prefers apps in `~/.local/share/applications` when a file type has no default app set, so Gyro becomes the default for those types. Set the defaults you want to keep first, for example `gio mime model/stl io.tangencylabs.solidcraft.desktop`.
+
+File icons need one more step. Files runs thumbnailers in a sandbox that sees only `/usr`, so the binary must also be in `/usr/local/bin`. Run this from the repo folder after every rebuild, then restart Files (`nautilus -q`):
+
+    pkexec install -m 755 "$PWD/target/release/gyro" /usr/local/bin/gyro
+
+FBX, .blend and .abc files get no icon, because Blender is not visible in the sandbox. The sandbox also shows only the file itself: OBJ icons have no MTL colours, and a `.gltf` with a separate `.bin` gets no icon.
+
+## Not done yet
+
+- Textures; glTF lines, points and sparse accessors; colours in 3MF, AMF, 3DS and DAE; VRML 1.0 and Inline.
+- Drag and drop works on X11 only (winit has no Wayland drop support).
+
+## License
+
+Copyright © 2026 LudaLunizz.
+
+Gyro is licensed under the GNU General Public License v3.0 only (GPL-3.0-only, see [LICENSE](LICENSE)).

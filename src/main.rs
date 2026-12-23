@@ -1,0 +1,562 @@
+// Copyright © 2026 LudaLunizz
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Gyro: a small 3D file viewer.
+
+mod load;
+mod render;
+
+use eframe::egui::{self, Align2, Color32, FontId, PointerButton, Sense, Vec2};
+use eframe::{egui_glow, glow, glow::HasContext as _};
+use std::f32::consts::FRAC_PI_2;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, mpsc};
+
+type M4 = [f32; 16]; // column-major, as OpenGL wants it
+/// Err("") means the open dialog was cancelled.
+type Loaded = Result<(load::Mesh, String), String>;
+
+const FOV: f32 = 0.8; // vertical, radians
+const HOME: View = View {
+    yaw: -0.6,
+    pitch: 0.45,
+    dist: 2.8,
+    pan: Vec2::ZERO,
+};
+
+fn main() -> eframe::Result {
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    if args.first().is_some_and(|a| a.as_os_str() == "--check") {
+        let mut failed = false;
+        for p in &args[1..] {
+            match load::load(p) {
+                Ok(m) => {
+                    let s = m.size();
+                    println!(
+                        "{:<5} {:>9} triangles  {:.2} x {:.2} x {:.2} {}  {}{}",
+                        if m.note.is_empty() { "ok" } else { "part" },
+                        m.idx.len() / 3,
+                        s[0],
+                        s[1],
+                        s[2],
+                        m.unit,
+                        p.display(),
+                        if m.note.is_empty() { String::new() } else { format!("  ({})", m.note) }
+                    );
+                }
+                Err(e) => {
+                    failed = true;
+                    println!("FAIL  {e}  {}", p.display());
+                }
+            }
+        }
+        std::process::exit(failed as i32);
+    }
+    if args.first().is_some_and(|a| a.as_os_str() == "--thumbnail") {
+        let [_, src, out, size] = &args[..] else {
+            eprintln!("usage: gyro --thumbnail FILE OUT.png SIZE");
+            std::process::exit(2);
+        };
+        if let Err(e) = thumbnail(src, out, size) {
+            eprintln!("gyro: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Gyro")
+            .with_app_id("gyro")
+            .with_inner_size([1100.0, 750.0]),
+        depth_buffer: 24,
+        multisampling: 4,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Gyro",
+        options,
+        Box::new(|cc| Ok(Box::new(Gyro::new(cc, args.into_iter().next())?))),
+    )
+}
+
+/// File-manager thumbnails (gyro.thumbnailer): the model drawn as the app first shows it.
+fn thumbnail(src: &Path, out: &Path, size: &Path) -> Result<(), String> {
+    let size = size
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|s| (16..=2048).contains(s))
+        .ok_or("thumbnail size must be 16 to 2048")?;
+    // a converter stuck on one file must not hold up the file manager for long
+    load::CONVERT_SECS.store(120, Ordering::Relaxed);
+    let img: image::DynamicImage = match load::load(src) {
+        Ok(m) if m.note.is_empty() => render::thumbnail(&m, size).into(),
+        // a design SolidCraft cannot (fully) rebuild here still has the picture SolidCraft saved with it
+        res => match (load::saved_preview(src), res) {
+            (Some(p), _) => {
+                let img = image::load_from_memory(&p).map_err(|e| e.to_string())?;
+                // the file manager asks for at most size × size; SolidCraft saves wider pictures
+                if img.width() > size || img.height() > size {
+                    img.resize(size, size, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                }
+            }
+            (None, Ok(m)) => render::thumbnail(&m, size).into(),
+            (None, Err(e)) => return Err(e),
+        },
+    };
+    img.save_with_format(out, image::ImageFormat::Png)
+        .map_err(|e| format!("{}: {e}", out.display()))
+}
+
+#[derive(Clone, Copy)]
+struct View {
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    pan: Vec2,
+}
+
+/// What is on screen now.
+struct Shown {
+    name: String,
+    tris: usize,
+    min: [f32; 3],
+    max: [f32; 3],
+    unit: &'static str,
+    z_up: bool,
+}
+
+struct Gyro {
+    gpu: Arc<Mutex<Gpu>>,
+    rx: Option<mpsc::Receiver<Loaded>>,
+    shown: Option<Shown>,
+    error: String,
+    view: View,
+}
+
+impl Gyro {
+    fn new(cc: &eframe::CreationContext, file: Option<PathBuf>) -> Result<Self, String> {
+        let gl = cc.gl.as_ref().ok_or("Gyro needs OpenGL")?;
+        let mut app = Self {
+            gpu: Arc::new(Mutex::new(Gpu::new(gl)?)),
+            rx: None,
+            shown: None,
+            error: String::new(),
+            view: HOME,
+        };
+        if let Some(f) = file {
+            app.open(&cc.egui_ctx, Some(f));
+        }
+        Ok(app)
+    }
+
+    /// Reads the file (or asks for one) on a worker thread, so big files and the dialog never freeze the window.
+    fn open(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let path = path.or_else(|| {
+                rfd::FileDialog::new()
+                    .add_filter("3D files", &load::EXTS)
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+            });
+            let msg = match path {
+                None => Err(String::new()),
+                Some(p) => load::load(&p).map(|m| {
+                    (
+                        m,
+                        p.file_name()
+                            .unwrap_or(p.as_os_str())
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) {
+        let Some(msg) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            return;
+        };
+        self.rx = None;
+        match msg {
+            Ok((mut m, name)) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
+                self.shown = Some(Shown {
+                    name,
+                    tris: m.idx.len() / 3,
+                    min: m.min,
+                    max: m.max,
+                    unit: m.unit,
+                    z_up: m.z_up,
+                });
+                self.error = std::mem::take(&mut m.note);
+                self.gpu.lock().unwrap().pending = Some(m);
+                self.view = HOME;
+            }
+            Err(e) => self.error = e,
+        }
+    }
+}
+
+impl eframe::App for Gyro {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.receive(&ctx);
+        if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+        {
+            self.open(&ctx, Some(p));
+        }
+
+        egui::Panel::top("bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Open…").clicked() {
+                    self.open(&ctx, None);
+                }
+                if let Some(s) = &self.shown {
+                    let z = [0, 1, 2].map(|a| s.max[a] - s.min[a]);
+                    ui.label(format!(
+                        "{}   {} triangles   {:.2} × {:.2} × {:.2} {}",
+                        s.name, s.tris, z[0], z[1], z[2], s.unit
+                    ));
+                }
+                if self.rx.is_some() {
+                    ui.spinner();
+                } else if !self.error.is_empty() {
+                    let err = egui::RichText::new(&self.error).color(ui.visuals().error_fg_color);
+                    ui.add(egui::Label::new(err).truncate()); // full text on hover
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak("drag: turn · right-drag: move · scroll: zoom · double-click: reset");
+                });
+            });
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+            // a soft studio gradient, light enough that black materials still stand out
+            let (top, bottom) = (Color32::from_rgb(82, 86, 94), Color32::from_rgb(38, 40, 44));
+            let mut bg = egui::Mesh::default();
+            for (p, c) in [
+                (rect.left_top(), top),
+                (rect.right_top(), top),
+                (rect.right_bottom(), bottom),
+                (rect.left_bottom(), bottom),
+            ] {
+                bg.colored_vertex(p, c);
+            }
+            bg.add_triangle(0, 1, 2);
+            bg.add_triangle(0, 2, 3);
+            ui.painter().add(bg);
+            let Some(s) = &self.shown else {
+                let hint = "Open a 3D file: STL, 3MF, OBJ, PLY, glTF, STEP, IGES, FBX, SolidCraft and more";
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    hint,
+                    FontId::proportional(16.0),
+                    ui.visuals().weak_text_color(),
+                );
+                return;
+            };
+            let aspect = rect.aspect_ratio();
+            let v = &mut self.view;
+            let d = resp.drag_delta();
+            if resp.dragged_by(PointerButton::Primary) {
+                v.yaw += d.x * 0.01;
+                v.pitch = (v.pitch + d.y * 0.01).clamp(-FRAC_PI_2, FRAC_PI_2);
+            }
+            if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) {
+                // one pixel moves the model one pixel at its centre
+                let k = 2.0 * v.dist / aspect.min(1.0) * (FOV / 2.0).tan() / rect.height();
+                v.pan += Vec2::new(d.x, -d.y) * k;
+            }
+            if resp.hovered() {
+                let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+                v.dist = (v.dist * (-scroll * 0.002).exp() / zoom).clamp(0.1, 50.0);
+            }
+            if resp.double_clicked() {
+                *v = HOME;
+            }
+            let (mv, proj) = matrices(v, s, aspect);
+            let gpu = self.gpu.clone();
+            let paint = egui_glow::CallbackFn::new(move |_, painter| {
+                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj)
+            });
+            ui.painter().add(egui::PaintCallback {
+                rect,
+                callback: Arc::new(paint),
+            });
+        });
+    }
+}
+
+/// Model-view and projection: fit the model in a unit sphere, stand it up, turn it, step back.
+fn matrices(v: &View, s: &Shown, aspect: f32) -> (M4, M4) {
+    let c = [0, 1, 2].map(|a| (s.min[a] + s.max[a]) / 2.0);
+    let r = (0..3)
+        .map(|a| (s.max[a] - s.min[a]).powi(2))
+        .sum::<f32>()
+        .sqrt()
+        / 2.0;
+    let r = if r > 0.0 { r } else { 1.0 };
+    let up = if s.z_up {
+        rot_x(-FRAC_PI_2)
+    } else {
+        move_scale([0.0; 3], 1.0)
+    };
+    let d = v.dist / aspect.min(1.0); // tall windows need more distance to fit the width
+    let parts = [
+        move_scale([v.pan.x, v.pan.y, -d], 1.0),
+        rot_x(v.pitch),
+        rot_y(v.yaw),
+        up,
+        move_scale(c.map(|x| -x / r), 1.0 / r),
+    ];
+    let mv = parts.iter().skip(1).fold(parts[0], |acc, m| mul(&acc, m));
+    let (f, near, far) = (1.0 / (FOV / 2.0).tan(), 0.01, 1000.0);
+    let proj = [
+        f / aspect,
+        0.,
+        0.,
+        0.,
+        0.,
+        f,
+        0.,
+        0.,
+        0.,
+        0.,
+        (far + near) / (near - far),
+        -1.,
+        0.,
+        0.,
+        2. * far * near / (near - far),
+        0.,
+    ];
+    (mv, proj)
+}
+
+fn mul(a: &M4, b: &M4) -> M4 {
+    std::array::from_fn(|i| (0..4).map(|k| a[k * 4 + i % 4] * b[i / 4 * 4 + k]).sum())
+}
+
+fn move_scale(t: [f32; 3], s: f32) -> M4 {
+    [
+        s, 0., 0., 0., 0., s, 0., 0., 0., 0., s, 0., t[0], t[1], t[2], 1.,
+    ]
+}
+
+fn rot_x(a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    [1., 0., 0., 0., 0., c, s, 0., 0., -s, c, 0., 0., 0., 0., 1.]
+}
+
+fn rot_y(a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    [c, 0., -s, 0., 0., 1., 0., 0., s, 0., c, 0., 0., 0., 0., 1.]
+}
+
+const VS: &str = "
+in vec3 a_pos;
+in vec4 a_col;
+in vec3 a_nrm;
+uniform mat4 u_mv;
+uniform mat4 u_proj;
+out vec3 v_eye;
+out vec3 v_nrm;
+out vec4 v_col;
+void main() {
+    vec4 e = u_mv * vec4(a_pos, 1.0);
+    v_eye = e.xyz;
+    v_nrm = mat3(u_mv) * a_nrm; // u_mv turns and scales evenly, so it carries normals too
+    v_col = a_col;
+    gl_Position = u_proj * e;
+}";
+
+// render::light in GLSL (keep the two in step). The face as drawn, turned toward the viewer, picks
+// the side of the smooth normal we see, so inside-out and mirrored faces light right too.
+const FS: &str = "
+precision highp float;
+in vec3 v_eye;
+in vec3 v_nrm;
+in vec4 v_col;
+out vec4 o_col;
+void main() {
+    vec3 f = cross(dFdx(v_eye), dFdy(v_eye));
+    if (dot(f, v_eye) > 0.0) f = -f;
+    vec3 n = normalize(v_nrm);
+    if (dot(n, f) < 0.0) n = -n;
+    vec3 v = normalize(-v_eye);
+    vec3 key = normalize(vec3(-0.5, 0.7, 0.55));
+    vec3 fill = normalize(vec3(0.8, 0.1, 0.45));
+    vec3 rim = normalize(vec3(0.2, 0.45, -0.9));
+    vec3 lit = mix(vec3(0.10, 0.10, 0.11), vec3(0.24, 0.26, 0.30), 0.5 + 0.5 * n.y)
+        + vec3(1.0, 0.96, 0.9) * max(dot(n, key), 0.0)
+        + vec3(0.30, 0.34, 0.40) * max(dot(n, fill), 0.0)
+        + 0.25 * max(dot(n, rim), 0.0);
+    float spec = 0.25 * pow(max(dot(n, normalize(key + v)), 0.0), 40.0);
+    float edge = 0.08 * pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    vec3 c = pow(v_col.rgb, vec3(2.2)) * lit + spec + edge;
+    o_col = vec4(min(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0), 1.0);
+}";
+
+/// GPU side: one shader and one mesh.
+struct Gpu {
+    prog: glow::Program,
+    vao: glow::VertexArray,
+    bufs: [glow::Buffer; 4],
+    count: i32,
+    /// Uploaded on the next paint, where the GL context is current.
+    pending: Option<load::Mesh>,
+}
+
+impl Gpu {
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        let ver = egui_glow::ShaderVersion::get(gl);
+        if !ver.is_new_shader_interface() {
+            return Err("Gyro needs OpenGL 3 or newer".into());
+        }
+        unsafe {
+            let prog = gl.create_program()?;
+            for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
+                let sh = gl.create_shader(kind)?;
+                gl.shader_source(sh, &format!("{}\n{src}", ver.version_declaration()));
+                gl.compile_shader(sh);
+                if !gl.get_shader_compile_status(sh) {
+                    return Err(gl.get_shader_info_log(sh));
+                }
+                gl.attach_shader(prog, sh);
+                gl.delete_shader(sh);
+            }
+            gl.bind_attrib_location(prog, 0, "a_pos");
+            gl.bind_attrib_location(prog, 1, "a_col");
+            gl.bind_attrib_location(prog, 2, "a_nrm");
+            gl.link_program(prog);
+            if !gl.get_program_link_status(prog) {
+                return Err(gl.get_program_info_log(prog));
+            }
+            let bufs = [
+                gl.create_buffer()?,
+                gl.create_buffer()?,
+                gl.create_buffer()?,
+                gl.create_buffer()?,
+            ];
+            Ok(Self {
+                prog,
+                vao: gl.create_vertex_array()?,
+                bufs,
+                count: 0,
+                pending: None,
+            })
+        }
+    }
+
+    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4) {
+        unsafe {
+            if let Some(m) = self.pending.take() {
+                gl.bind_vertex_array(Some(self.vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.bufs[0]));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&m.pos),
+                    glow::STATIC_DRAW,
+                );
+                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 0, 0);
+                gl.enable_vertex_attrib_array(0);
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.bufs[1]));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&m.col),
+                    glow::STATIC_DRAW,
+                );
+                gl.vertex_attrib_pointer_f32(1, 4, glow::UNSIGNED_BYTE, true, 0, 0);
+                gl.enable_vertex_attrib_array(1);
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.bufs[3]));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&m.nrm),
+                    glow::STATIC_DRAW,
+                );
+                gl.vertex_attrib_pointer_f32(2, 3, glow::BYTE, true, 4, 0);
+                gl.enable_vertex_attrib_array(2);
+                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.bufs[2]));
+                gl.buffer_data_u8_slice(
+                    glow::ELEMENT_ARRAY_BUFFER,
+                    bytemuck::cast_slice(&m.idx),
+                    glow::STATIC_DRAW,
+                );
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                self.count = m.idx.len() as i32;
+            }
+            if self.count == 0 {
+                return;
+            }
+            // egui draws no depth, so the whole depth buffer is ours; egui turns the depth test off again after us
+            gl.enable(glow::DEPTH_TEST);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.use_program(Some(self.prog));
+            gl.uniform_matrix_4_f32_slice(
+                gl.get_uniform_location(self.prog, "u_mv").as_ref(),
+                false,
+                mv,
+            );
+            gl.uniform_matrix_4_f32_slice(
+                gl.get_uniform_location(self.prog, "u_proj").as_ref(),
+                false,
+                proj,
+            );
+            gl.bind_vertex_array(Some(self.vao));
+            gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
+            gl.bind_vertex_array(None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_view_fits_the_model_and_keeps_z_up() {
+        let s = Shown {
+            name: String::new(),
+            tris: 0,
+            min: [0.0; 3],
+            max: [2.0, 4.0, 6.0],
+            unit: "mm",
+            z_up: true,
+        };
+        let (mv, proj) = matrices(&HOME, &s, 1.5);
+        let c = mul(&proj, &mv);
+        let ndc = |p: [f32; 3]| {
+            let v: [f32; 4] = std::array::from_fn(|r| {
+                c[r] * p[0] + c[4 + r] * p[1] + c[8 + r] * p[2] + c[12 + r]
+            });
+            [v[0] / v[3], v[1] / v[3], v[2] / v[3]]
+        };
+        let mid = ndc([1.0, 2.0, 3.0]);
+        assert!(
+            mid[0].abs() < 1e-5 && mid[1].abs() < 1e-5,
+            "centre lands mid-screen: {mid:?}"
+        );
+        for x in [0.0, 2.0] {
+            for y in [0.0, 4.0] {
+                for z in [0.0, 6.0] {
+                    assert!(
+                        ndc([x, y, z]).iter().all(|c| c.abs() < 1.0),
+                        "corner {x},{y},{z} off screen"
+                    );
+                }
+            }
+        }
+        assert!(ndc([1.0, 2.0, 6.0])[1] > 0.0, "+Z shows as up");
+    }
+}
