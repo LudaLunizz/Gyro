@@ -16,6 +16,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 meshopt = "0.7"
 rfd = "0.18"
 roxmltree = "0.21"
-# not used in code: eframe without its defaults also drops winit's, and GNOME Wayland needs them for the title bar
-winit = "0.30.13"
+# not used in code: eframe without its defaults also drops winit's, and GNOME Wayland needs them for the title bar.
+# notitle keeps the bar but not its text, which drops ab_glyph and the unmaintained ttf-parser (RUSTSEC-2026-0192).
+# shortcut: no title text on GNOME Wayland, switch to csd-adwaita-skrifa once eframe moves to winit 0.31
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
