@@ -28,6 +28,9 @@ cargo test
 
 - **GitHub Actions are pinned to a full commit SHA** with the version in a
   comment; Dependabot proposes updates.
+- **Releases:** push a tag `vX.Y.Z` that matches `Cargo.toml`; the release workflow
+  builds the Linux tarball on Ubuntu 22.04 and attaches it with `SHA256SUMS.txt`.
+  Run `python3 packaging/third-party-notices.py` after a dependency change to see the notices.
 
 ## Issues and pull requests
 
