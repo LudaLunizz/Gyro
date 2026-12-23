@@ -1,6 +1,6 @@
 [package]
 name = "gyro"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "3D file viewer and thumbnailer: STL, 3MF, OBJ, PLY, glTF, OFF, AMF, 3DS, Collada, VRML/X3D; STEP, IGES, 3DM, USD, SolidCraft designs through SolidCraft; FBX, .blend, Alembic through Blender"
