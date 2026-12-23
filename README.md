@@ -60,6 +60,7 @@ FBX, .blend and .abc files get no icon, because Blender is not visible in the sa
 
 - Textures; glTF lines, points and sparse accessors; colours in 3MF, AMF, 3DS and DAE; VRML 1.0 and Inline.
 - Drag and drop works on X11 only (winit has no Wayland drop support).
+- On GNOME Wayland the title bar shows no text (the font code winit uses for it is unmaintained); the file name is in Gyro's top bar.
 
 ## License
 
