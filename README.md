@@ -8,7 +8,7 @@ A 3D file viewer for Linux, written in Rust (egui on OpenGL). It also draws the 
 - **Through SolidCraft** (`solidcraft-cli` must be installed): STEP/STP, IGES/IGS, Rhino 3DM, FreeCAD FCStd, USD/USDA/USDC/USDZ and SolidCraft designs (.sc, .scprt, .scasm, .solidcraft). A design with a feature SolidCraft cannot rebuild still opens as far as it gets, with a note in the top bar.
 - **Through Blender** (`blender` on PATH): FBX, .blend, Alembic .abc and Draco-compressed glTF.
 
-Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, VRML/X3D materials and SolidCraft body colours. Everything else is grey.
+Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, 3MF colour groups and base materials, VRML/X3D materials and SolidCraft body colours. Everything else is grey.
 
 ## Use
 
@@ -58,7 +58,7 @@ FBX, .blend and .abc files get no icon, because Blender is not visible in the sa
 
 ## Not done yet
 
-- Textures; glTF lines, points and sparse accessors; colours in 3MF, AMF, 3DS and DAE; VRML 1.0 and Inline.
+- Textures; glTF lines, points and sparse accessors; colours in AMF, 3DS and DAE; slicer filament colours and painted areas in 3MF; VRML 1.0 and Inline.
 - Drag and drop works on X11 only (winit has no Wayland drop support).
 - On GNOME Wayland the title bar shows no text (the font code winit uses for it is unmaintained); the file name is in Gyro's top bar.
 
