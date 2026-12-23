@@ -1294,6 +1294,7 @@ dependencies = [
  "gltf",
  "image",
  "meshopt",
+ "quick-xml",
  "rfd",
  "roxmltree",
  "winit",

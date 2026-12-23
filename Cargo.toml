@@ -14,6 +14,8 @@ gltf = { version = "1.4.1", default-features = false, features = ["utils", "exte
 image = { version = "0.25", default-features = false, features = ["png"] }
 # EXT_meshopt_compression glTFs: the official meshoptimizer decoder (C++)
 meshopt = "0.7"
+# 3MF read as a stream, not as a whole tree in memory; winit's wayland-scanner already builds it
+quick-xml = "0.41"
 rfd = "0.18"
 roxmltree = "0.21"
 # not used in code: eframe without its defaults also drops winit's, and GNOME Wayland needs them for the title bar.
