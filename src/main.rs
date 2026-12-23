@@ -6,7 +6,7 @@
 mod load;
 mod render;
 
-use eframe::egui::{self, Align2, Color32, FontId, PointerButton, Sense, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Key, PointerButton, Sense, Vec2};
 use eframe::{egui_glow, glow, glow::HasContext as _};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 
 type M4 = [f32; 16]; // column-major, as OpenGL wants it
-/// Err("") means the open dialog was cancelled.
-type Loaded = Result<(load::Mesh, String), String>;
+/// The file and what came of reading it; None when the open dialog was closed.
+type Loaded = Option<(PathBuf, Result<load::Mesh, String>)>;
 
 /// The viewer's background, top and bottom: a soft studio gradient, light enough that black
 /// materials still stand out. Thumbnails get it too (`backdrop`).
@@ -155,6 +155,8 @@ struct Gyro {
     gpu: Arc<Mutex<Gpu>>,
     rx: Option<mpsc::Receiver<Loaded>>,
     shown: Option<Shown>,
+    /// The file read last, shown or not: ←/→ go on from it.
+    file: Option<PathBuf>,
     error: String,
     view: View,
 }
@@ -166,6 +168,7 @@ impl Gyro {
             gpu: Arc::new(Mutex::new(Gpu::new(gl)?)),
             rx: None,
             shown: None,
+            file: None,
             error: String::new(),
             view: HOME,
         };
@@ -187,18 +190,12 @@ impl Gyro {
                     .add_filter("All files", &["*"])
                     .pick_file()
             });
-            let msg = match path {
-                None => Err(String::new()),
-                Some(p) => load::load(&p).map(|m| {
-                    (
-                        m,
-                        p.file_name()
-                            .unwrap_or(p.as_os_str())
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                }),
-            };
+            let msg = path.map(|p| {
+                // absolute, so ←/→ also find the folder of a file named on the command line
+                let p = std::path::absolute(&p).unwrap_or(p);
+                let read = load::load(&p);
+                (p, read)
+            });
             let _ = tx.send(msg);
             ctx.request_repaint();
         });
@@ -209,8 +206,17 @@ impl Gyro {
             return;
         };
         self.rx = None;
-        match msg {
-            Ok((mut m, name)) => {
+        let Some((path, read)) = msg else {
+            self.error.clear(); // the dialog was closed
+            return;
+        };
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        match read {
+            Ok(mut m) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
                 self.shown = Some(Shown {
                     name,
@@ -224,8 +230,10 @@ impl Gyro {
                 self.gpu.lock().unwrap().pending = Some(m);
                 self.view = HOME;
             }
-            Err(e) => self.error = e,
+            // the model before stays on screen, so say which file failed
+            Err(e) => self.error = format!("{name}: {e}"),
         }
+        self.file = Some(path);
     }
 }
 
@@ -234,6 +242,17 @@ impl eframe::App for Gyro {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+        {
+            self.open(&ctx, Some(p));
+        }
+        // ←/→: the 3D file before or after this one in its folder. Not while one is loading: a held
+        // key would start a read (maybe a SolidCraft or Blender run) for every file it passes.
+        let step = ctx.input(|i| {
+            i.key_pressed(Key::ArrowRight) as isize - i.key_pressed(Key::ArrowLeft) as isize
+        });
+        if step != 0
+            && self.rx.is_none()
+            && let Some(p) = self.file.as_deref().and_then(|f| neighbour(f, step))
         {
             self.open(&ctx, Some(p));
         }
@@ -257,7 +276,7 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("drag: turn · right-drag: move · scroll: zoom · double-click: reset");
+                    ui.weak("drag: turn · right-drag: move · scroll: zoom · double-click: reset · arrow keys: other files");
                 });
             });
         });
@@ -318,6 +337,37 @@ impl eframe::App for Gyro {
             });
         });
     }
+}
+
+/// The 3D file `step` places after `path` in its folder (before it if negative), going round at
+/// the ends. Hidden files are skipped, as in Files.
+// shortcut: case-blind name order, so part10 comes before part2 (Files sorts numbers by value);
+// upgrade if that order gets in the way
+fn neighbour(path: &Path, step: isize) -> Option<PathBuf> {
+    let key = |p: &Path| {
+        p.file_name()
+            .map(|n| (n.to_string_lossy().to_lowercase(), n.to_owned()))
+    };
+    let mut files: Vec<PathBuf> = std::fs::read_dir(path.parent()?)
+        .ok()?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            let ext = name
+                .rsplit_once('.')
+                .map_or("", |(_, e)| e)
+                .to_ascii_lowercase();
+            !name.starts_with('.') && load::EXTS.contains(&ext.as_str()) && p.is_file()
+        })
+        .collect();
+    files.sort_by_cached_key(|p| key(p));
+    // a file that is gone (or hidden) still has neighbours: the ones around where it would sort
+    let i = match files.binary_search_by_key(&key(path), |p| key(p)) {
+        Ok(i) => i as isize + step,
+        Err(i) => i as isize + step - (step > 0) as isize,
+    };
+    let n = files.len() as isize;
+    (n > 0).then(|| files[i.rem_euclid(n) as usize].clone())
 }
 
 /// Model-view and projection: fit the model in a unit sphere, stand it up, turn it, step back.
@@ -558,6 +608,38 @@ mod tests {
         assert!(out.get_pixel(0, 0)[2] > out.get_pixel(0, 3)[2] + 20, "lighter at the top");
         let edge = out.get_pixel(2, 2);
         assert!(edge[3] > 128 && edge[3] < 255 && edge[0] > 140, "{edge:?}");
+    }
+
+    #[test]
+    fn arrows_go_through_the_folders_3d_files_by_name() {
+        let dir = std::env::temp_dir().join(format!("gyro-test-next-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("e.stl")).unwrap(); // a folder, not a file
+        for f in ["a.stl", "B.obj", "d.STL", ".hidden.stl", "notes.txt"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        let next = |f: &str, step| {
+            neighbour(&dir.join(f), step)
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        };
+        assert_eq!(next("a.stl", 1).as_deref(), Some("B.obj"), "case-blind");
+        assert_eq!(next("B.obj", 1).as_deref(), Some("d.STL"));
+        assert_eq!(
+            next("d.STL", 1).as_deref(),
+            Some("a.stl"),
+            "round at the end, past the .txt and the folder named e.stl"
+        );
+        assert_eq!(
+            next("a.stl", -1).as_deref(),
+            Some("d.STL"),
+            "round at the start, past the hidden file"
+        );
+        assert_eq!(
+            next("c.stl", 1).as_deref(),
+            Some("d.STL"),
+            "a file that is gone still has neighbours"
+        );
+        assert_eq!(next("c.stl", -1).as_deref(), Some("B.obj"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

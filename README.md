@@ -18,6 +18,8 @@ Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, VRML/X3D materials a
 
 Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click to reset the view.
 
+Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped).
+
 Sizes: STL, CAD and SolidCraft files in mm, 3MF in its own unit, glTF in metres, the others in the file's own numbers.
 
 ## Build and install
