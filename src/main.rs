@@ -930,15 +930,27 @@ impl Gpu {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.depth_mask(false);
-            for (on, vao, count, rgba) in [
-                (look.edges, self.edge_vao, self.edge_count, [0.06, 0.06, 0.07, 0.8]),
-                (look.grid, self.grid_vao, self.grid_count, [1.0, 1.0, 1.0, 0.16]),
-            ] {
-                if on {
-                    gl.uniform_4_f32_slice(col.as_ref(), &rgba);
-                    gl.bind_vertex_array(Some(vao));
-                    gl.draw_arrays(glow::LINES, 0, count);
+            if look.edges {
+                gl.uniform_4_f32_slice(col.as_ref(), &[0.06, 0.06, 0.07, 0.8]);
+                gl.bind_vertex_array(Some(self.edge_vao));
+                gl.draw_arrays(glow::LINES, 0, self.edge_count);
+            }
+            if look.grid {
+                if look.edges {
+                    // the grid sits a hair under the model, so it needs the faces' true depth back:
+                    // a depth-only redraw without the offset (always nearer, so no clear needed)
+                    gl.use_program(Some(self.prog));
+                    gl.color_mask(false, false, false, false);
+                    gl.depth_mask(true);
+                    gl.bind_vertex_array(Some(self.vao));
+                    gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
+                    gl.color_mask(true, true, true, true);
+                    gl.depth_mask(false);
+                    gl.use_program(Some(self.line_prog));
                 }
+                gl.uniform_4_f32_slice(col.as_ref(), &[1.0, 1.0, 1.0, 0.16]);
+                gl.bind_vertex_array(Some(self.grid_vao));
+                gl.draw_arrays(glow::LINES, 0, self.grid_count);
             }
             gl.depth_mask(true);
             gl.bind_vertex_array(None);
