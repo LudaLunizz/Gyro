@@ -173,6 +173,8 @@ struct Gyro {
     file: Option<(PathBuf, Option<SystemTime>)>,
     error: String,
     view: View,
+    /// No perspective (key 5); kept through view keys and other files.
+    flat: bool,
 }
 
 impl Gyro {
@@ -185,6 +187,7 @@ impl Gyro {
             file: None,
             error: String::new(),
             view: HOME,
+            flat: false,
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, Some(f));
@@ -283,6 +286,9 @@ impl eframe::App for Gyro {
         if let Some(&(_, yaw, pitch)) = VIEWS.iter().find(|v| ctx.input(|i| i.key_pressed(v.0))) {
             self.view = View { yaw, pitch, ..HOME };
         }
+        if ctx.input(|i| i.key_pressed(Key::Num5)) {
+            self.flat = !self.flat;
+        }
         // the file saved again (by SolidCraft, a slicer, Blender, ...): read it again
         // shortcut: only the file itself is watched, not its .mtl or .bin; upgrade if those change alone
         if self.rx.is_none()
@@ -314,7 +320,7 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · arrow keys: other files";
+                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · arrow keys: other files";
                     // cut short (full text on hover) when the file's numbers need the room
                     ui.add(egui::Label::new(egui::RichText::new(help).weak()).truncate());
                 });
@@ -348,6 +354,7 @@ impl eframe::App for Gyro {
                 return;
             };
             let aspect = rect.aspect_ratio();
+            let flat = self.flat;
             let v = &mut self.view;
             let d = resp.drag_delta();
             if resp.dragged_by(PointerButton::Primary) {
@@ -366,10 +373,10 @@ impl eframe::App for Gyro {
             if resp.double_clicked() {
                 *v = HOME;
             }
-            let (mv, proj) = matrices(v, s, aspect);
+            let (mv, proj) = matrices(v, s, aspect, flat);
             let gpu = self.gpu.clone();
             let paint = egui_glow::CallbackFn::new(move |_, painter| {
-                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj)
+                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, flat)
             });
             ui.painter().add(egui::PaintCallback {
                 rect,
@@ -415,7 +422,8 @@ fn neighbour(path: &Path, step: isize) -> Option<PathBuf> {
 }
 
 /// Model-view and projection: fit the model in a unit sphere, stand it up, turn it, step back.
-fn matrices(v: &View, s: &Shown, aspect: f32) -> (M4, M4) {
+/// `flat` drops the perspective; the model's centre keeps its size on screen.
+fn matrices(v: &View, s: &Shown, aspect: f32, flat: bool) -> (M4, M4) {
     let c = [0, 1, 2].map(|a| (s.min[a] + s.max[a]) / 2.0);
     let r = (0..3)
         .map(|a| (s.max[a] - s.min[a]).powi(2))
@@ -438,6 +446,29 @@ fn matrices(v: &View, s: &Shown, aspect: f32) -> (M4, M4) {
     ];
     let mv = parts.iter().skip(1).fold(parts[0], |acc, m| mul(&acc, m));
     let (f, near, far) = (1.0 / (FOV / 2.0).tan(), 0.01, 1000.0);
+    if flat {
+        let (h, near) = (d / f, -far); // half the height seen at the centre; nothing behind the eye is cut
+        let z = 2.0 / (near - far);
+        let proj = [
+            1. / (h * aspect),
+            0.,
+            0.,
+            0.,
+            0.,
+            1. / h,
+            0.,
+            0.,
+            0.,
+            0.,
+            z,
+            0.,
+            0.,
+            0.,
+            (far + near) / (near - far),
+            1.,
+        ];
+        return (mv, proj);
+    }
     let proj = [
         f / aspect,
         0.,
@@ -503,13 +534,14 @@ precision highp float;
 in vec3 v_eye;
 in vec3 v_nrm;
 in vec4 v_col;
+uniform float u_flat; // 1 in the flat view: the eye looks straight down -z everywhere
 out vec4 o_col;
 void main() {
+    vec3 v = u_flat > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-v_eye);
     vec3 f = cross(dFdx(v_eye), dFdy(v_eye));
-    if (dot(f, v_eye) > 0.0) f = -f;
+    if (dot(f, v) < 0.0) f = -f;
     vec3 n = normalize(v_nrm);
     if (dot(n, f) < 0.0) n = -n;
-    vec3 v = normalize(-v_eye);
     vec3 key = normalize(vec3(-0.5, 0.7, 0.55));
     vec3 fill = normalize(vec3(0.8, 0.1, 0.45));
     vec3 rim = normalize(vec3(0.2, 0.45, -0.9));
@@ -574,7 +606,7 @@ impl Gpu {
         }
     }
 
-    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4) {
+    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4, flat: bool) {
         unsafe {
             if let Some(m) = self.pending.take() {
                 gl.bind_vertex_array(Some(self.vao));
@@ -628,6 +660,10 @@ impl Gpu {
                 gl.get_uniform_location(self.prog, "u_proj").as_ref(),
                 false,
                 proj,
+            );
+            gl.uniform_1_f32(
+                gl.get_uniform_location(self.prog, "u_flat").as_ref(),
+                flat as i32 as f32,
             );
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
@@ -698,7 +734,7 @@ mod tests {
             z_up: true,
             measure: String::new(),
         };
-        let (mv, proj) = matrices(&HOME, &s, 1.5);
+        let (mv, proj) = matrices(&HOME, &s, 1.5, false);
         let c = mul(&proj, &mv);
         let ndc = |p: [f32; 3]| {
             let v: [f32; 4] = std::array::from_fn(|r| {
@@ -739,7 +775,7 @@ mod tests {
         };
         let eye_z = |k: Key, p: [f32; 3]| {
             let &(_, yaw, pitch) = VIEWS.iter().find(|v| v.0 == k).unwrap();
-            let (mv, _) = matrices(&View { yaw, pitch, ..HOME }, &s, 1.0);
+            let (mv, _) = matrices(&View { yaw, pitch, ..HOME }, &s, 1.0, false);
             mv[2] * p[0] + mv[6] * p[1] + mv[10] * p[2] + mv[14]
         };
         let nearest = |k| {
@@ -749,5 +785,34 @@ mod tests {
         assert_eq!(nearest(Key::Num1), [0., -1., 0.], "front = the -Y side of a Z-up model");
         assert_eq!(nearest(Key::Num2), [1., 0., 0.], "right side = +X");
         assert_eq!(nearest(Key::Num3), [0., 0., 1.], "top = +Z");
+    }
+
+    #[test]
+    fn flat_view_keeps_the_centre_size_and_drops_perspective() {
+        let s = Shown {
+            name: String::new(),
+            path: PathBuf::new(),
+            tris: 0,
+            min: [-1.0; 3],
+            max: [1.0; 3],
+            unit: "mm",
+            z_up: true,
+            measure: String::new(),
+        };
+        let front = View { yaw: 0.0, pitch: 0.0, ..HOME };
+        let x = |flat, p: [f32; 3]| {
+            let (mv, proj) = matrices(&front, &s, 1.5, flat);
+            let c = mul(&proj, &mv);
+            let v: [f32; 4] = std::array::from_fn(|r| {
+                c[r] * p[0] + c[4 + r] * p[1] + c[8 + r] * p[2] + c[12 + r]
+            });
+            v[0] / v[3]
+        };
+        // the model's front and back corners (-Y is nearest in the front view)
+        let (near, back) = ([1.0, -1.0, 0.0], [1.0, 1.0, 0.0]);
+        assert!(x(false, near) > x(false, back) + 0.01, "perspective: nearer looks wider");
+        assert!((x(true, near) - x(true, back)).abs() < 1e-5, "flat: depth changes nothing");
+        let mid = [1.0, 0.0, 0.0];
+        assert!((x(true, mid) - x(false, mid)).abs() < 1e-5, "same size at the centre");
     }
 }
