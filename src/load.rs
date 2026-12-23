@@ -3,6 +3,7 @@
 
 //! File readers: every format becomes one triangle mesh.
 
+use quick_xml::events::{BytesStart, Event};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -653,51 +654,143 @@ fn unit(s: Option<&str>) -> &'static str {
     }
 }
 
-// shortcut: roxmltree keeps the whole XML tree in memory (a 5M-triangle 3MF peaks at 3.1 GB for ~4 s,
-// freed after); switch to quick-xml streaming if such files get common
-
 fn three_mf(f: impl Read + Seek) -> Result<Mesh, String> {
     let mut z = zip::ZipArchive::new(f).map_err(|e| format!("3MF: {e}"))?;
-    let mut parts = HashMap::new();
+    let (mut models, mut root) = (HashMap::new(), None);
     for i in 0..z.len() {
-        let mut e = z.by_index(i).map_err(|e| format!("3MF: {e}"))?;
+        let e = z.by_index(i).map_err(|e| format!("3MF: {e}"))?;
         let name = part_name(&e.name().map_err(|e| format!("3MF: {e}"))?);
-        if name.ends_with(".model") || name.ends_with(".rels") {
+        let mut r = std::io::BufReader::new(e.take(1 << 31));
+        if name.ends_with(".model") {
+            let m = model_3mf(r).map_err(|e| format!("3MF {name}: {e}"))?;
+            models.insert(name, m);
+        } else if name == "/_rels/.rels" {
             let mut s = String::new();
-            (&mut e)
-                .take(1 << 31)
-                .read_to_string(&mut s)
+            r.read_to_string(&mut s)
                 .map_err(|e| format!("3MF {name}: {e}"))?;
-            parts.insert(name, s);
+            let d = roxmltree::Document::parse(&s).map_err(|e| format!("3MF {name}: {e}"))?;
+            root = d
+                .descendants()
+                .find(|n| n.attribute("Type").is_some_and(|t| t.ends_with("/3dmodel")))
+                .and_then(|n| n.attribute("Target"))
+                .map(part_name);
         }
     }
-    let docs = parts
-        .iter()
-        .map(|(k, s)| {
-            Ok((
-                k.as_str(),
-                roxmltree::Document::parse(s).map_err(|e| format!("3MF {k}: {e}"))?,
-            ))
-        })
-        .collect::<Result<HashMap<_, _>, String>>()?;
-    let root = docs
-        .get("/_rels/.rels")
-        .and_then(|d| {
-            d.descendants()
-                .find(|n| n.attribute("Type").is_some_and(|t| t.ends_with("/3dmodel")))
-        })
-        .and_then(|n| n.attribute("Target"))
-        .map_or_else(|| "/3d/3dmodel.model".to_string(), part_name);
-    let doc = docs.get(root.as_str()).ok_or("3MF file has no 3D model")?;
-    let mut m = Mesh::new(true, unit(doc.root_element().attribute("unit")));
-    for item in doc.descendants().filter(|n| n.has_tag_name("item")) {
-        let id = item
-            .attribute("objectid")
-            .ok_or("3MF item without objectid")?;
-        let path = path_attr(item).unwrap_or_else(|| root.clone());
-        add_object(&docs, &path, id, transform_3mf(item)?, &mut m, 0)?;
+    let root = root.unwrap_or_else(|| "/3d/3dmodel.model".to_string());
+    let doc = models.get(&root).ok_or("3MF file has no 3D model")?;
+    let mut m = Mesh::new(true, doc.unit);
+    for item in &doc.items {
+        let path = item.path.as_deref().unwrap_or(&root);
+        add_object(&models, path, &item.id, item.t, &mut m, 0)?;
     }
     Ok(m)
+}
+
+/// One .model part of a 3MF: its objects, each in its own frame, and what the build places.
+#[derive(Default)]
+struct Model {
+    unit: &'static str,
+    objects: HashMap<String, Object>,
+    items: Vec<Placed>,
+}
+
+/// An object's own triangles, and the objects it is made of.
+#[derive(Default)]
+struct Object {
+    pos: Vec<[f32; 3]>,
+    idx: Vec<u32>,
+    parts: Vec<Placed>,
+}
+
+/// An item or component: which object (path None = in the same part), moved how.
+struct Placed {
+    path: Option<String>,
+    id: String,
+    t: [f32; 12],
+}
+
+/// Reads a .model part as a stream: a big mesh never sits in memory as XML or as a tree.
+fn model_3mf(r: impl std::io::BufRead) -> Result<Model, String> {
+    let mut x = quick_xml::Reader::from_reader(r);
+    x.config_mut().expand_empty_elements = true;
+    let (mut buf, mut model) = (vec![], Model::default());
+    let mut obj: Option<(String, Object)> = None;
+    let mut in_mesh = false; // vertices and triangles count only in an object's mesh
+    loop {
+        match x.read_event_into(&mut buf).map_err(|e| e.to_string())? {
+            Event::Start(e) => match (e.local_name().as_ref(), &mut obj) {
+                (b"model", _) => {
+                    let [u] = attrs(&e, ["unit"])?;
+                    model.unit = unit(u.as_deref());
+                }
+                (b"object", _) => {
+                    let [id] = attrs(&e, ["id"])?;
+                    obj = Some((id.ok_or("object without id")?.into_owned(), Object::default()));
+                }
+                (b"mesh", Some(_)) => in_mesh = true,
+                (b"vertex", Some((_, o))) if in_mesh => {
+                    let [x, y, z] = attrs(&e, ["x", "y", "z"])?;
+                    o.pos.push([num(x.as_deref())?, num(y.as_deref())?, num(z.as_deref())?]);
+                }
+                (b"triangle", Some((id, o))) if in_mesh => {
+                    let n = o.pos.len() as u32;
+                    for v in attrs(&e, ["v1", "v2", "v3"])? {
+                        let i: u32 = num(v.as_deref())?;
+                        if i >= n {
+                            return Err(format!(
+                                "object {id}: a triangle uses vertex {i}, but there are only {n}"
+                            ));
+                        }
+                        o.idx.push(i);
+                    }
+                }
+                (b"component", Some((_, o))) => o.parts.push(placed(&e)?),
+                (b"item", _) => model.items.push(placed(&e)?),
+                _ => {}
+            },
+            Event::End(e) => match e.local_name().as_ref() {
+                b"mesh" => in_mesh = false,
+                b"object" => {
+                    if let Some((id, o)) = obj.take() {
+                        model.objects.entry(id).or_insert(o); // the first of two with one id, as before
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => return Ok(model),
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+/// A tag's attribute values for `keys`, by local name ("p:path" is "path").
+fn attrs<'a, const N: usize>(
+    e: &'a BytesStart,
+    keys: [&str; N],
+) -> Result<[Option<Cow<'a, str>>; N], String> {
+    let mut v = [const { None }; N];
+    for a in e.attributes() {
+        let a = a.map_err(|e| e.to_string())?;
+        if a.key.as_namespace_binding().is_some() {
+            continue;
+        }
+        if let Some(k) = keys.iter().position(|k| k.as_bytes() == a.key.local_name().as_ref()) {
+            v[k] = Some(a.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(v)
+}
+
+/// An <item> or <component>.
+fn placed(e: &BytesStart) -> Result<Placed, String> {
+    let [id, path, t] = attrs(e, ["objectid", "path", "transform"])?;
+    let tag = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+    Ok(Placed {
+        id: id.ok_or(format!("{tag} without objectid"))?.into_owned(),
+        path: path.map(|p| part_name(&p)),
+        t: transform_3mf(t.as_deref())?,
+    })
 }
 
 /// Zip entry names and 3MF part paths compared the same way: leading slash, lower case.
@@ -705,14 +798,8 @@ fn part_name(s: &str) -> String {
     format!("/{}", s.trim_start_matches('/')).to_ascii_lowercase()
 }
 
-fn path_attr(n: roxmltree::Node) -> Option<String> {
-    n.attributes()
-        .find(|a| a.name() == "path")
-        .map(|a| part_name(a.value()))
-}
-
-fn transform_3mf(n: roxmltree::Node) -> Result<[f32; 12], String> {
-    let Some(s) = n.attribute("transform") else {
+fn transform_3mf(s: Option<&str>) -> Result<[f32; 12], String> {
+    let Some(s) = s else {
         return Ok(ID);
     };
     let v = s
@@ -724,7 +811,7 @@ fn transform_3mf(n: roxmltree::Node) -> Result<[f32; 12], String> {
 }
 
 fn add_object(
-    docs: &HashMap<&str, roxmltree::Document>,
+    models: &HashMap<String, Model>,
     path: &str,
     id: &str,
     t: [f32; 12],
@@ -734,42 +821,18 @@ fn add_object(
     if depth > 16 {
         return Err("3MF parts nest too deep".into());
     }
-    let doc = docs
+    let obj = models
         .get(path)
-        .ok_or_else(|| format!("3MF part {path} is missing"))?;
-    let obj = doc
-        .descendants()
-        .find(|n| n.has_tag_name("object") && n.attribute("id") == Some(id))
+        .ok_or_else(|| format!("3MF part {path} is missing"))?
+        .objects
+        .get(id)
         .ok_or_else(|| format!("3MF object {id} is missing in {path}"))?;
-    if let Some(mesh) = obj.children().find(|n| n.has_tag_name("mesh")) {
-        let base = m.pos.len() as u32;
-        for v in mesh.descendants().filter(|n| n.has_tag_name("vertex")) {
-            let p = [
-                num(v.attribute("x"))?,
-                num(v.attribute("y"))?,
-                num(v.attribute("z"))?,
-            ];
-            m.pos.push(apply(&t, p));
-        }
-        let n = m.pos.len() as u32 - base;
-        for tri in mesh.descendants().filter(|n| n.has_tag_name("triangle")) {
-            for a in ["v1", "v2", "v3"] {
-                let i: u32 = num(tri.attribute(a))?;
-                if i >= n {
-                    return Err(format!(
-                        "3MF object {id}: a triangle uses vertex {i}, but there are only {n}"
-                    ));
-                }
-                m.idx.push(base + i);
-            }
-        }
-    }
-    for c in obj.descendants().filter(|n| n.has_tag_name("component")) {
-        let p = path_attr(c).unwrap_or_else(|| path.to_string());
-        let cid = c
-            .attribute("objectid")
-            .ok_or("3MF component without objectid")?;
-        add_object(docs, &p, cid, then(&transform_3mf(c)?, &t), m, depth + 1)?;
+    let base = m.pos.len() as u32;
+    m.pos.extend(obj.pos.iter().map(|&p| apply(&t, p)));
+    m.idx.extend(obj.idx.iter().map(|&i| base + i));
+    for c in &obj.parts {
+        let p = c.path.as_deref().unwrap_or(path);
+        add_object(models, p, &c.id, then(&c.t, &t), m, depth + 1)?;
     }
     Ok(())
 }
