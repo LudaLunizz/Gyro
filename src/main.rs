@@ -179,6 +179,10 @@ struct Gyro {
     grid: bool,
     /// The X, Y, Z sign in the corner (key A).
     axes: bool,
+    /// Where the model was drawn last, for "Save picture…".
+    view_rect: egui::Rect,
+    /// A picture being saved: an error, or "" when it went well or the dialog was closed.
+    saving: Option<mpsc::Receiver<String>>,
     /// Sharp and open edges as lines (key E).
     edges: bool,
     /// The section cut (key C), as a share of the model's height from its bottom; None when off.
@@ -198,6 +202,8 @@ impl Gyro {
             flat: false,
             grid: true,
             axes: true,
+            view_rect: egui::Rect::NOTHING,
+            saving: None,
             edges: false,
             cut: None,
         };
@@ -233,6 +239,37 @@ impl Gyro {
             });
             let _ = tx.send(msg);
             ctx.request_repaint();
+        });
+    }
+
+    /// Saves the view as it is on screen to a PNG, by default next to the model with its name.
+    fn save_picture(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        self.saving = Some(rx);
+        let (rect, ppp) = (self.view_rect, ctx.pixels_per_point());
+        let model = self.shown.as_ref().map(|s| s.path.with_extension("png"));
+        let ctx2 = ctx.clone();
+        // the next frame's pixels, cut to the view; the dialog then runs on a thread, as in `open`
+        ctx.request_screenshot(move |img| {
+            let img = img.region(&rect, Some(ppp));
+            std::thread::spawn(move || {
+                let mut dialog = rfd::FileDialog::new().add_filter("PNG picture", &["png"]);
+                if let Some(m) = &model
+                    && let (Some(dir), Some(name)) = (m.parent(), m.file_name())
+                {
+                    dialog = dialog.set_directory(dir).set_file_name(name.to_string_lossy());
+                }
+                let msg = dialog.save_file().map_or(String::new(), |p| {
+                    let (w, h) = (img.width() as u32, img.height() as u32);
+                    let rgba = image::ExtendedColorType::Rgba8;
+                    match image::save_buffer_with_format(&p, img.as_raw(), w, h, rgba, image::ImageFormat::Png) {
+                        Ok(()) => String::new(),
+                        Err(e) => format!("{}: {e}", p.display()),
+                    }
+                });
+                let _ = tx.send(msg);
+                ctx2.request_repaint();
+            });
         });
     }
 
@@ -281,6 +318,12 @@ impl eframe::App for Gyro {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
+        if let Some(msg) = self.saving.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.saving = None;
+            if !msg.is_empty() {
+                self.error = msg;
+            }
+        }
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
         {
             self.open(&ctx, Some(p));
@@ -337,6 +380,10 @@ impl eframe::App for Gyro {
                 if ui.button("Open…").clicked() {
                     self.open(&ctx, None);
                 }
+                let can_save = self.shown.is_some() && self.saving.is_none();
+                if ui.add_enabled(can_save, egui::Button::new("Save picture…")).clicked() {
+                    self.save_picture(&ctx);
+                }
                 if let Some(s) = &self.shown {
                     let z = [0, 1, 2].map(|a| s.max[a] - s.min[a]);
                     let grid = match self.grid {
@@ -368,6 +415,7 @@ impl eframe::App for Gyro {
 
         egui::CentralPanel::default().show(ui, |ui| {
             let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+            self.view_rect = rect;
             let [top, bottom] = BG.map(|[r, g, b]| Color32::from_rgb(r, g, b));
             let mut bg = egui::Mesh::default();
             for (p, c) in [
