@@ -2,6 +2,8 @@
 
 A 3D file viewer for Linux, written in Rust (egui on OpenGL). It also draws the icons of 3D files in Files (Nautilus): each file shows a small picture of its model.
 
+<img src="docs/demo.gif" width="800" alt="Gyro turning a SolidCraft drawer tray, with edges and a cut view">
+
 ## What it opens
 
 - **Read by Gyro itself:** STL, 3MF, OBJ (with MTL colours), PLY, glTF/GLB (also meshopt-compressed and quantized), OFF, AMF, 3DS, Collada DAE, VRML 2.0 WRL, X3D.
