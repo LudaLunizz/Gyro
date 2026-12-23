@@ -18,7 +18,7 @@ Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, VRML/X3D materials a
 
 Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click to reset the view.
 
-Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped).
+Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped). 1, 2 and 3 show the front, right side and top; 0 goes back to the start view.
 
 When the open file changes on disk (saved again in SolidCraft, a slicer or Blender), Gyro reads it again and keeps the view.
 

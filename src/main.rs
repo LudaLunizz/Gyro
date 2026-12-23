@@ -32,6 +32,13 @@ const HOME: View = View {
     dist: 2.8,
     pan: Vec2::ZERO,
 };
+/// Number keys and the side of the model they turn to the screen; 0 is the start view.
+const VIEWS: [(Key, f32, f32); 4] = [
+    (Key::Num0, HOME.yaw, HOME.pitch),
+    (Key::Num1, 0.0, 0.0),        // front
+    (Key::Num2, -FRAC_PI_2, 0.0), // right side
+    (Key::Num3, 0.0, FRAC_PI_2),  // top
+];
 
 fn main() -> eframe::Result {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
@@ -266,6 +273,9 @@ impl eframe::App for Gyro {
         {
             self.open(&ctx, Some(p));
         }
+        if let Some(&(_, yaw, pitch)) = VIEWS.iter().find(|v| ctx.input(|i| i.key_pressed(v.0))) {
+            self.view = View { yaw, pitch, ..HOME };
+        }
         // the file saved again (by SolidCraft, a slicer, Blender, ...): read it again
         // shortcut: only the file itself is watched, not its .mtl or .bin; upgrade if those change alone
         if self.rx.is_none()
@@ -297,7 +307,7 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("drag: turn · right-drag: move · scroll: zoom · double-click: reset · arrow keys: other files");
+                    ui.weak("drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · arrow keys: other files");
                 });
             });
         });
@@ -702,5 +712,31 @@ mod tests {
             }
         }
         assert!(ndc([1.0, 2.0, 6.0])[1] > 0.0, "+Z shows as up");
+    }
+
+    #[test]
+    fn number_keys_show_front_side_and_top() {
+        // a Z-up model 10 deep: which side is nearest the camera in each view
+        let s = Shown {
+            name: String::new(),
+            path: PathBuf::new(),
+            tris: 0,
+            min: [-1.0; 3],
+            max: [1.0; 3],
+            unit: "mm",
+            z_up: true,
+        };
+        let eye_z = |k: Key, p: [f32; 3]| {
+            let &(_, yaw, pitch) = VIEWS.iter().find(|v| v.0 == k).unwrap();
+            let (mv, _) = matrices(&View { yaw, pitch, ..HOME }, &s, 1.0);
+            mv[2] * p[0] + mv[6] * p[1] + mv[10] * p[2] + mv[14]
+        };
+        let nearest = |k| {
+            let sides = [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.], [0., 1., 0.], [-1., 0., 0.], [0., 0., -1.]];
+            sides.into_iter().max_by(|a, b| eye_z(k, *a).total_cmp(&eye_z(k, *b))).unwrap()
+        };
+        assert_eq!(nearest(Key::Num1), [0., -1., 0.], "front = the -Y side of a Z-up model");
+        assert_eq!(nearest(Key::Num2), [1., 0., 0.], "right side = +X");
+        assert_eq!(nearest(Key::Num3), [0., 0., 1.], "top = +Z");
     }
 }
