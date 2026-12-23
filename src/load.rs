@@ -698,8 +698,22 @@ struct Model {
 #[derive(Default)]
 struct Object {
     pos: Vec<[f32; 3]>,
+    col: Vec<[u8; 4]>,
     idx: Vec<u32>,
     parts: Vec<Placed>,
+}
+
+/// An <object> while its tags stream in.
+struct Reading {
+    id: String,
+    o: Object,
+    /// The object's colour group, for triangles that give only indices into it.
+    pid: Option<String>,
+    /// The object's colour, for its points.
+    col: [u8; 4],
+    /// Points in the file; copies for triangles in other colours come after them.
+    n: u32,
+    copies: HashMap<(u32, [u8; 4]), u32>,
 }
 
 /// An item or component: which object (path None = in the same part), moved how.
@@ -714,8 +728,11 @@ fn model_3mf(r: impl std::io::BufRead) -> Result<Model, String> {
     let mut x = quick_xml::Reader::from_reader(r);
     x.config_mut().expand_empty_elements = true;
     let (mut buf, mut model) = (vec![], Model::default());
-    let mut obj: Option<(String, Object)> = None;
+    let mut obj: Option<Reading> = None;
     let mut in_mesh = false; // vertices and triangles count only in an object's mesh
+    // colour groups and base materials by id; 3MF lists them before the objects that use them
+    let mut groups: HashMap<String, Vec<[u8; 4]>> = HashMap::new();
+    let mut group: Option<(String, Vec<[u8; 4]>)> = None;
     loop {
         match x.read_event_into(&mut buf).map_err(|e| e.to_string())? {
             Event::Start(e) => match (e.local_name().as_ref(), &mut obj) {
@@ -723,36 +740,76 @@ fn model_3mf(r: impl std::io::BufRead) -> Result<Model, String> {
                     let [u] = attrs(&e, ["unit"])?;
                     model.unit = unit(u.as_deref());
                 }
-                (b"object", _) => {
+                (b"basematerials" | b"colorgroup", _) => {
                     let [id] = attrs(&e, ["id"])?;
-                    obj = Some((id.ok_or("object without id")?.into_owned(), Object::default()));
+                    group = id.map(|id| (id.into_owned(), vec![]));
+                }
+                (b"base" | b"color", _) => {
+                    if let Some((_, g)) = &mut group {
+                        let [base, color] = attrs(&e, ["displaycolor", "color"])?;
+                        g.push(base.or(color).as_deref().and_then(hex_colour).unwrap_or(GREY));
+                    }
+                }
+                (b"object", _) => {
+                    let [id, pid, pindex] = attrs(&e, ["id", "pid", "pindex"])?;
+                    obj = Some(Reading {
+                        id: id.ok_or("object without id")?.into_owned(),
+                        o: Object::default(),
+                        col: colour_3mf(&groups, pid.as_deref(), pindex.as_deref()).unwrap_or(GREY),
+                        pid: pid.map(Cow::into_owned),
+                        n: 0,
+                        copies: HashMap::new(),
+                    });
                 }
                 (b"mesh", Some(_)) => in_mesh = true,
-                (b"vertex", Some((_, o))) if in_mesh => {
+                (b"vertex", Some(r)) if in_mesh => {
                     let [x, y, z] = attrs(&e, ["x", "y", "z"])?;
-                    o.pos.push([num(x.as_deref())?, num(y.as_deref())?, num(z.as_deref())?]);
+                    r.o.pos.push([num(x.as_deref())?, num(y.as_deref())?, num(z.as_deref())?]);
+                    r.o.col.push(r.col);
+                    r.n += 1;
                 }
-                (b"triangle", Some((id, o))) if in_mesh => {
-                    let n = o.pos.len() as u32;
-                    for v in attrs(&e, ["v1", "v2", "v3"])? {
-                        let i: u32 = num(v.as_deref())?;
-                        if i >= n {
+                (b"triangle", Some(r)) if in_mesh => {
+                    let [v1, v2, v3, pid, p1, p2, p3] =
+                        attrs(&e, ["v1", "v2", "v3", "pid", "p1", "p2", "p3"])?;
+                    let pid = pid.as_deref().or(r.pid.as_deref());
+                    // a triangle's own colour: p1 alone colours all of it, p2 and p3 its other corners
+                    let own = p1.as_deref().map(|p| [p, p2.as_deref().unwrap_or(p), p3.as_deref().unwrap_or(p)]);
+                    for (k, v) in [v1, v2, v3].iter().enumerate() {
+                        let mut i: u32 = num(v.as_deref())?;
+                        if i >= r.n {
+                            let (id, n) = (&r.id, r.n);
                             return Err(format!(
                                 "object {id}: a triangle uses vertex {i}, but there are only {n}"
                             ));
                         }
-                        o.idx.push(i);
+                        if let Some(c) = own.and_then(|p| colour_3mf(&groups, pid, Some(p[k])))
+                            && c != r.o.col[i as usize]
+                        {
+                            // the point in another colour: a copy of it, one per colour
+                            let (pos, col) = (&mut r.o.pos, &mut r.o.col);
+                            i = *r.copies.entry((i, c)).or_insert_with(|| {
+                                pos.push(pos[i as usize]);
+                                col.push(c);
+                                pos.len() as u32 - 1
+                            });
+                        }
+                        r.o.idx.push(i);
                     }
                 }
-                (b"component", Some((_, o))) => o.parts.push(placed(&e)?),
+                (b"component", Some(r)) => r.o.parts.push(placed(&e)?),
                 (b"item", _) => model.items.push(placed(&e)?),
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
                 b"mesh" => in_mesh = false,
+                b"basematerials" | b"colorgroup" => {
+                    if let Some((id, g)) = group.take() {
+                        groups.insert(id, g);
+                    }
+                }
                 b"object" => {
-                    if let Some((id, o)) = obj.take() {
-                        model.objects.entry(id).or_insert(o); // the first of two with one id, as before
+                    if let Some(r) = obj.take() {
+                        model.objects.entry(r.id).or_insert(r.o); // the first of two with one id, as before
                     }
                 }
                 _ => {}
@@ -780,6 +837,18 @@ fn attrs<'a, const N: usize>(
         }
     }
     Ok(v)
+}
+
+/// Colour `i` of group `pid`. Textures and material mixes are not read, so they stay grey.
+fn colour_3mf(groups: &HashMap<String, Vec<[u8; 4]>>, pid: Option<&str>, i: Option<&str>) -> Option<[u8; 4]> {
+    groups.get(pid?)?.get(i?.trim().parse::<usize>().ok()?).copied()
+}
+
+/// "#RRGGBB" or "#RRGGBBAA", sRGB like the screen; the alpha is not shown.
+fn hex_colour(s: &str) -> Option<[u8; 4]> {
+    let h = s.trim().strip_prefix('#').filter(|h| matches!(h.len(), 6 | 8))?;
+    let b = |k: usize| u8::from_str_radix(h.get(k..k + 2)?, 16).ok();
+    Some([b(0)?, b(2)?, b(4)?, 255])
 }
 
 /// An <item> or <component>.
@@ -829,6 +898,7 @@ fn add_object(
         .ok_or_else(|| format!("3MF object {id} is missing in {path}"))?;
     let base = m.pos.len() as u32;
     m.pos.extend(obj.pos.iter().map(|&p| apply(&t, p)));
+    m.col.extend(&obj.col);
     m.idx.extend(obj.idx.iter().map(|&i| base + i));
     for c in &obj.parts {
         let p = c.path.as_deref().unwrap_or(path);
@@ -2106,16 +2176,42 @@ mod tests {
                 format!(r#"<model {ns}><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>"#),
             ),
         ];
+        let m = three_mf(zip_3mf(&files)).and_then(finish).unwrap();
+        assert_eq!(m.pos, [[10., 5., 0.], [10., 6., 0.], [9., 5., 0.]]);
+        assert_eq!((m.idx.as_slice(), m.unit), (&[0, 1, 2][..], "mm"));
+    }
+
+    fn zip_3mf(files: &[(&str, String)]) -> std::io::Cursor<Vec<u8>> {
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let o = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         for (name, body) in files {
-            w.start_file(name, o).unwrap();
+            w.start_file(*name, o).unwrap();
             w.write_all(body.as_bytes()).unwrap();
         }
-        let m = three_mf(w.finish().unwrap()).and_then(finish).unwrap();
-        assert_eq!(m.pos, [[10., 5., 0.], [10., 6., 0.], [9., 5., 0.]]);
-        assert_eq!((m.idx.as_slice(), m.unit), (&[0, 1, 2][..], "mm"));
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn three_mf_colours_for_objects_triangles_and_corners() {
+        // object red (base material 0); triangle 2 green from the colour group; triangle 3 per corner
+        // from the object's base materials: blue, red, blue; the group's second colour has an alpha
+        let model = r##"<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02"><resources>
+            <basematerials id="1"><base name="red" displaycolor="#FF0000"/><base name="blue" displaycolor="#0000ffFF"/></basematerials>
+            <m:colorgroup id="2"><m:color color="#00FF00"/><m:color color="#FFFFFF80"/></m:colorgroup>
+            <object id="3" pid="1" pindex="0"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/><vertex x="1" y="1" z="0"/></vertices>
+            <triangles><triangle v1="0" v2="1" v3="2"/><triangle v1="1" v2="3" v3="2" pid="2" p1="0"/><triangle v1="0" v2="2" v3="3" p1="1" p2="0" p3="1"/><triangle v1="3" v2="1" v3="0" pid="2" p1="1"/></triangles></mesh></object>
+            </resources><build><item objectid="3"/></build></model>"##;
+        let m = three_mf(zip_3mf(&[("3D/3dmodel.model", model.to_string())])).unwrap();
+        let (r, g, b, w) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]);
+        let corners: Vec<_> = m.idx.iter().map(|&i| m.col[i as usize]).collect();
+        assert_eq!(corners, [r, r, r, g, g, g, b, r, b, w, w, w]);
+        // copies sit on their points, one per point and colour
+        let at: Vec<_> = m.idx.iter().map(|&i| m.pos[i as usize]).collect();
+        assert_eq!(at[3..9], [[1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 0.], [0., 1., 0.], [1., 1., 0.]]);
+        assert_eq!(m.pos.len(), 4 + 3 + 2 + 3);
+        let m = finish(m).unwrap();
+        assert!([r, g, b, w].iter().all(|c| m.col.contains(c)));
     }
 
     /// A GLB around `json` and `bin`, padded as the format wants.
