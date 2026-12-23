@@ -48,6 +48,8 @@ pub struct Mesh {
     pub max: [f32; 3],
     /// Shown beside the file name: what the file holds that Gyro could not show.
     pub note: String,
+    /// Line ends of the sharp and open edges (`edge_lines`); the viewer fills it, thumbnails don't.
+    pub edges: Vec<[f32; 3]>,
 }
 
 impl Mesh {
@@ -68,14 +70,7 @@ impl Mesh {
     // shortcut: an edge shared by 3+ triangles counts as closed, and a model that cuts through
     // itself gets a wrong volume; upgrade if printers' checks need those
     pub fn measure(&self) -> Measure {
-        let mut ids = HashMap::with_capacity(self.pos.len());
-        let weld: Vec<u32> = (self.pos.iter())
-            .map(|p| {
-                let n = ids.len() as u32;
-                *ids.entry(p.map(f32::to_bits)).or_insert(n)
-            })
-            .collect();
-        drop(ids);
+        let weld = self.weld();
         let (mut volume, mut area) = (0.0f64, 0.0f64);
         let mut edges = Vec::with_capacity(self.idx.len());
         for t in self.idx.as_chunks::<3>().0 {
@@ -101,6 +96,60 @@ impl Mesh {
             area,
             open_edges,
         }
+    }
+}
+
+impl Mesh {
+    /// One number per vertex, the same for vertices at the same point.
+    fn weld(&self) -> Vec<u32> {
+        let mut ids = HashMap::with_capacity(self.pos.len());
+        (self.pos.iter())
+            .map(|p| {
+                let n = ids.len() as u32;
+                *ids.entry(p.map(f32::to_bits)).or_insert(n)
+            })
+            .collect()
+    }
+
+    /// Line ends for the edges worth drawing: where two faces meet at more than 30°, the rims of
+    /// holes (one face) and edges three or more faces share. Corners are matched by position.
+    pub fn edge_lines(&self) -> Vec<[f32; 3]> {
+        const SHARP: f32 = 0.866; // cos 30°
+        let weld = self.weld();
+        let tris = self.idx.as_chunks::<3>().0;
+        let normal = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| self.pos[i as usize]);
+            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
+            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            n.map(|x| x / l) // NaN for a triangle with no area: never counts as sharp
+        };
+        // (edge, triangle, its two vertices) for every triangle side
+        let mut sides = Vec::with_capacity(self.idx.len());
+        for (k, t) in tris.iter().enumerate() {
+            for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (p, q) = (weld[i as usize] as u64, weld[j as usize] as u64);
+                if p != q {
+                    sides.push((p.min(q) << 32 | p.max(q), k as u32, i, j));
+                }
+            }
+        }
+        sides.sort_unstable_by_key(|s| s.0);
+        let mut ends = Vec::new();
+        for e in sides.chunk_by(|a, b| a.0 == b.0) {
+            let draw = match e {
+                [a, b] => {
+                    let (n, m) = (normal(&tris[a.1 as usize]), normal(&tris[b.1 as usize]));
+                    // the sign drops out, so a neighbour wound the other way is no edge
+                    (n[0] * m[0] + n[1] * m[1] + n[2] * m[2]).abs() < SHARP
+                }
+                _ => true,
+            };
+            if draw {
+                ends.extend([self.pos[e[0].2 as usize], self.pos[e[0].3 as usize]]);
+            }
+        }
+        ends
     }
 }
 
@@ -1842,6 +1891,26 @@ mod tests {
         m.idx.truncate(33); // one triangle gone: a hole with 3 edges
         assert_eq!(m.measure().open_edges, 3);
         assert_eq!(m.measure().text(""), "not closed: 3 open edges   area 22.00");
+    }
+
+    #[test]
+    fn edge_lines_are_the_cube_edges_and_hole_rims() {
+        let faces = [
+            [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4],
+            [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
+        ];
+        let corner = |i: u32| [i & 1, i >> 1 & 1, i >> 2 & 1].map(|b| b as f32);
+        let mut m = Mesh::new(true, "mm");
+        m.pos = faces.iter().flatten().map(|&i| corner(i)).collect();
+        m.idx = (0..36).collect();
+        assert_eq!(m.edge_lines().len(), 24, "the 12 cube edges, not the face diagonals");
+        m.idx.truncate(33);
+        assert_eq!(m.edge_lines().len(), 26, "the hole's diagonal rim joins them");
+        // two triangles folded 20°: no edge but the 4 open rims
+        let (s, c) = 20f32.to_radians().sin_cos();
+        m.pos = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 0.], [0., 1., 0.], [-c, 0., s]];
+        m.idx = vec![0, 1, 2, 3, 4, 5];
+        assert_eq!(m.edge_lines().len(), 8, "4 open sides; the shallow fold is no edge");
     }
 
     #[test]
