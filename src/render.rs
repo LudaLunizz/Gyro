@@ -8,48 +8,21 @@ use crate::load::Mesh;
 use crate::{HOME, M4, Shown, matrices};
 
 /// Share of the picture left clear on each side.
-const MARGIN: f32 = 0.04;
+pub const MARGIN: f32 = 0.04;
 
 /// The model as the app first shows it, fitted into a `size` x `size` picture with a clear background.
 pub fn thumbnail(m: &Mesh, size: u32) -> image::RgbaImage {
     // drawn larger, then averaged down, for smooth edges
     let ss = if size <= 512 { 3 } else { 2 };
     let w = (size * ss) as usize;
-    let s = Shown {
-        name: String::new(),
-        path: Default::default(),
-        tris: 0,
-        min: m.min,
-        max: m.max,
-        unit: "",
-        z_up: m.z_up,
-        measure: String::new(),
-    };
-    let (mv, proj) = matrices(&HOME, &s, 1.0, false);
-    let eye: Vec<[f32; 3]> = m.pos.iter().map(|&p| xform(&mv, p, 1.0)).collect();
+    let (mv, eye, flat) = start_view(m);
     let nrm: Vec<[f32; 3]> = m
         .nrm
         .iter()
         .map(|n| xform(&mv, [n[0], n[1], n[2]].map(f32::from), 0.0))
         .collect();
-    // fit what is drawn, not its bounding sphere, so flat and long parts fill the picture too
-    let flat: Vec<[f32; 2]> = eye
-        .iter()
-        .map(|&e| {
-            let c: [f32; 4] = std::array::from_fn(|r| {
-                proj[r] * e[0] + proj[4 + r] * e[1] + proj[8 + r] * e[2] + proj[12 + r]
-            });
-            [c[0] / c[3], c[1] / c[3]]
-        })
-        .collect();
-    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    for p in &flat {
-        for k in 0..2 {
-            (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
-        }
-    }
-    let k = (1.0 - 2.0 * MARGIN) * w as f32 / (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-9);
-    let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let (span, mid) = bounds(&flat);
+    let k = (1.0 - 2.0 * MARGIN) * w as f32 / span;
     let half = w as f32 / 2.0;
     let scr: Vec<[f32; 2]> = flat
         .iter()
@@ -121,6 +94,53 @@ pub fn thumbnail(m: &Mesh, size: u32) -> image::RgbaImage {
         let [r, g, b] = sum.map(|v| (v / hit as f32 * 255.0).round().clamp(0.0, 255.0) as u8);
         image::Rgba([r, g, b, (hit * 255 / (ss * ss)) as u8])
     })
+}
+
+/// How `thumbnail` frames the model, so the app can draw it the same way: the zoom, and the
+/// centre on screen (-1 to 1), that fit it into a square picture with the margins.
+pub fn frame(m: &Mesh) -> (f32, [f32; 2]) {
+    let (span, mid) = bounds(&start_view(m).2);
+    ((1.0 - 2.0 * MARGIN) * 2.0 / span, mid)
+}
+
+/// The model at the start view in a square picture: the model-view matrix, and its points in eye
+/// space and on screen (-1 to 1).
+fn start_view(m: &Mesh) -> (M4, Vec<[f32; 3]>, Vec<[f32; 2]>) {
+    let s = Shown {
+        name: String::new(),
+        path: Default::default(),
+        tris: 0,
+        min: m.min,
+        max: m.max,
+        unit: "",
+        z_up: m.z_up,
+        measure: String::new(),
+    };
+    let (mv, proj) = matrices(&HOME, &s, 1.0, false);
+    let eye: Vec<[f32; 3]> = m.pos.iter().map(|&p| xform(&mv, p, 1.0)).collect();
+    let flat = eye
+        .iter()
+        .map(|&e| {
+            let c: [f32; 4] = std::array::from_fn(|r| {
+                proj[r] * e[0] + proj[4 + r] * e[1] + proj[8 + r] * e[2] + proj[12 + r]
+            });
+            [c[0] / c[3], c[1] / c[3]]
+        })
+        .collect();
+    (mv, eye, flat)
+}
+
+/// The larger of the width and height the points span, and their centre: pictures fit what is
+/// drawn, not its bounding sphere, so flat and long parts fill them too.
+fn bounds(flat: &[[f32; 2]]) -> (f32, [f32; 2]) {
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in flat {
+        for k in 0..2 {
+            (lo[k], hi[k]) = (lo[k].min(p[k]), hi[k].max(p[k]));
+        }
+    }
+    let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-9);
+    (span, [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0])
 }
 
 /// The app's light (main.rs FS, keep the two in step): a warm key from the upper left, a cool fill

@@ -8,5 +8,5 @@ Icon=gyro
 Terminal=false
 Categories=Graphics;3DGraphics;Viewer;
 Keywords=3D;model;mesh;CAD;STL;STEP;viewer;
-MimeType=model/stl;model/x.stl-binary;model/x.stl-ascii;model/3mf;model/obj;model/x-ply;model/gltf-binary;model/gltf+json;model/x-off;application/x-amf;image/x-3ds;model/vnd.collada+xml;model/vrml;model/x3d+xml;model/step;model/iges;model/x-3dm;application/x-extension-fcstd;model/x-usd;model/vnd.usda;model/vnd.usdz+zip;application/x-solidcraft;application/x-solidcraft-part;application/x-solidcraft-assembly;model/x-fbx;application/x-blender;model/x-alembic;
+MimeType=model/stl;model/x.stl-binary;model/x.stl-ascii;model/3mf;model/obj;model/x-ply;model/gltf-binary;model/gltf+json;model/x-off;application/x-amf;image/x-3ds;model/vnd.collada+xml;model/vrml;model/x3d+xml;model/step;model/iges;model/x-3dm;application/x-extension-fcstd;model/x-usd;model/vnd.usda;model/vnd.usdz+zip;application/x-solidcraft;application/x-solidcraft-part;application/x-solidcraft-assembly;model/x-fbx;application/x-blender;model/x-alembic;inode/directory;
 StartupWMClass=gyro

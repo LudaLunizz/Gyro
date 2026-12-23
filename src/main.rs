@@ -105,7 +105,15 @@ fn thumbnail(src: &Path, out: &Path, size: &Path) -> Result<(), String> {
         .ok_or("thumbnail size must be 16 to 2048")?;
     // a converter stuck on one file must not hold up the file manager for long
     load::CONVERT_SECS.store(120, Ordering::Relaxed);
-    let img: image::DynamicImage = match load::load(src) {
+    backdrop(picture(src, size)?.into_rgba8())
+        .save_with_format(out, image::ImageFormat::Png)
+        .map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// The model drawn as the app first shows it, at most `size` pixels wide and high, on a clear
+/// background: for file-manager thumbnails and the folder view's tiles.
+fn picture(src: &Path, size: u32) -> Result<image::DynamicImage, String> {
+    Ok(match load::load(src) {
         Ok(m) if m.note.is_empty() => render::thumbnail(&m, size).into(),
         // a design SolidCraft cannot (fully) rebuild here still has the picture SolidCraft saved with it
         res => match (load::saved_preview(src), res) {
@@ -121,10 +129,7 @@ fn thumbnail(src: &Path, out: &Path, size: &Path) -> Result<(), String> {
             (None, Ok(m)) => render::thumbnail(&m, size).into(),
             (None, Err(e)) => return Err(e),
         },
-    };
-    backdrop(img.into_rgba8())
-        .save_with_format(out, image::ImageFormat::Png)
-        .map_err(|e| format!("{}: {e}", out.display()))
+    })
 }
 
 /// `img` over the viewer's background at `BACKDROP` opacity (straight alpha, as PNG stores it).
@@ -164,6 +169,67 @@ struct Shown {
     measure: String,
 }
 
+/// A tile's size in points; its picture has that many pixels on a normal screen.
+const TILE: f32 = 200.0;
+
+/// The folder view (key F): every 3D file in a folder as a tile with its picture.
+struct Folder {
+    dir: PathBuf,
+    files: Vec<PathBuf>,
+    /// Each file's picture, or why it has none; None while it is still being drawn.
+    pics: Vec<Option<Result<egui::TextureHandle, String>>>,
+    /// The pictures, from one worker thread, in file order.
+    rx: mpsc::Receiver<(usize, Result<egui::ColorImage, String>)>,
+    /// The tile being turned.
+    live: Option<Live>,
+    /// Bring the open file's tile into sight on the next frame.
+    seek: bool,
+}
+
+/// A tile being turned: which one, its view, and once read, its model's box and framing (the
+/// model itself goes to `Gyro::tile_gpu`).
+struct Live {
+    index: usize,
+    view: View,
+    rx: Option<mpsc::Receiver<Result<(load::Mesh, Framed), String>>>,
+    model: Option<Framed>,
+}
+
+/// A model's box for `matrices`, and how its picture frames it (`render::frame`): zoom, centre.
+type Framed = (Shown, f32, [f32; 2]);
+
+impl Folder {
+    /// Reads tile `i`'s model on a worker thread, to turn it in place.
+    fn turn(&mut self, ctx: &egui::Context, i: usize) {
+        let (tx, rx) = mpsc::channel();
+        let (path, ctx) = (self.files[i].clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let read = load::load(&path).map(|m| {
+                let (zoom, mid) = render::frame(&m);
+                let s = Shown {
+                    name: String::new(),
+                    path,
+                    tris: 0,
+                    min: m.min,
+                    max: m.max,
+                    unit: m.unit,
+                    z_up: m.z_up,
+                    measure: String::new(),
+                };
+                (m, (s, zoom, mid))
+            });
+            let _ = tx.send(read);
+            ctx.request_repaint();
+        });
+        self.live = Some(Live {
+            index: i,
+            view: HOME,
+            rx: Some(rx),
+            model: None,
+        });
+    }
+}
+
 struct Gyro {
     gpu: Arc<Mutex<Gpu>>,
     rx: Option<mpsc::Receiver<Loaded>>,
@@ -187,6 +253,12 @@ struct Gyro {
     edges: bool,
     /// The section cut (key C), as a share of the model's height from its bottom; None when off.
     cut: Option<f32>,
+    /// The folder view; kept while a model is shown, so F goes back to it without drawing again.
+    folder: Option<Folder>,
+    /// The folder view is on screen.
+    browsing: bool,
+    /// The model of the tile being turned.
+    tile_gpu: Arc<Mutex<Gpu>>,
 }
 
 impl Gyro {
@@ -206,11 +278,69 @@ impl Gyro {
             saving: None,
             edges: false,
             cut: None,
+            folder: None,
+            browsing: false,
+            tile_gpu: Arc::new(Mutex::new(Gpu::new(gl)?)),
         };
         if let Some(f) = file {
-            app.open(&cc.egui_ctx, Some(f));
+            app.show_path(&cc.egui_ctx, f);
         }
         Ok(app)
+    }
+
+    /// A folder shows the folder view, a file its model.
+    fn show_path(&mut self, ctx: &egui::Context, p: PathBuf) {
+        if p.is_dir() {
+            self.open_folder(ctx, std::path::absolute(&p).unwrap_or(p));
+        } else {
+            self.browsing = false;
+            self.open(ctx, Some(p));
+        }
+    }
+
+    /// Shows the folder view of `dir`: the tiles at once, their pictures one by one from a worker
+    /// thread that reads one model at a time.
+    fn open_folder(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.browsing = true;
+        let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
+        let files = folder_files(&dir);
+        if let Some(f) = &mut self.folder
+            && f.dir == dir
+            && f.files == files
+        {
+            f.seek = true; // shown before, the pictures are still there
+            return;
+        }
+        // shortcut: the picture size is taken now, so a folder named on the command line of a
+        // HiDPI screen gets pictures for a normal one; upgrade if they look soft there
+        let px = (TILE * ctx.pixels_per_point()).round() as u32;
+        let (tx, rx) = mpsc::channel();
+        let (list, ctx) = (files.clone(), ctx.clone());
+        // shortcut: one worker with no time limit for converters (CONVERT_SECS is for the whole
+        // app), so pictures come one by one and a stuck SolidCraft or Blender run holds up the
+        // rest; upgrade to a few workers if big folders feel slow
+        std::thread::spawn(move || {
+            for (i, f) in list.iter().enumerate() {
+                let pic = picture(f, px).map(|img| {
+                    let img = img.into_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
+                });
+                if tx.send((i, pic)).is_err() {
+                    return; // another folder took this one's place
+                }
+                ctx.request_repaint();
+            }
+        });
+        self.folder = Some(Folder {
+            pics: vec![None; files.len()],
+            dir,
+            files,
+            rx,
+            live: None,
+            seek: true,
+        });
     }
 
     /// Reads the file (or asks for one) on a worker thread, so big files and the dialog never freeze the window.
@@ -289,11 +419,15 @@ impl Gyro {
             .into_owned();
         match read {
             Ok((mut m, k)) => {
-                // the same file read again keeps the view; another one starts from home
+                // the same file read again keeps the view; another one starts from home, in the
+                // model view (opened from the folder view too)
                 if self.shown.as_ref().is_none_or(|s| s.path != path) {
                     self.view = HOME;
+                    self.browsing = false;
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
+                if !self.browsing {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
+                }
                 self.shown = Some(Shown {
                     name,
                     path: path.clone(),
@@ -312,6 +446,144 @@ impl Gyro {
         }
         self.file = Some((path, time));
     }
+
+    /// Takes in the folder view's new pictures, and the model of the tile being turned.
+    fn receive_folder(&mut self, ctx: &egui::Context) {
+        let Some(f) = &mut self.folder else {
+            return;
+        };
+        for (i, pic) in f.rx.try_iter() {
+            let name = f.files[i].to_string_lossy();
+            f.pics[i] = Some(pic.map(|img| ctx.load_texture(name, img, egui::TextureOptions::LINEAR)));
+        }
+        if let Some(l) = &mut f.live
+            && let Some(read) = l.rx.as_ref().and_then(|rx| rx.try_recv().ok())
+        {
+            l.rx = None;
+            match read {
+                Ok((m, framed)) => {
+                    self.tile_gpu.lock().unwrap().pending = Some(m);
+                    l.model = Some(framed);
+                }
+                // the tile keeps its picture
+                Err(e) => {
+                    let name = f.files[l.index].file_name().unwrap_or_default().to_string_lossy();
+                    self.error = format!("{name}: {e}");
+                }
+            }
+        }
+    }
+
+    /// Key F: from the model to its folder's view, and back.
+    fn flip_folder(&mut self, ctx: &egui::Context) {
+        if !self.browsing {
+            // with no file read yet (Gyro started on a folder), the folder shown before
+            let dir = self.file.as_ref().and_then(|(f, _)| f.parent()).map(Path::to_path_buf);
+            if let Some(dir) = dir.or_else(|| self.folder.as_ref().map(|f| f.dir.clone())) {
+                self.open_folder(ctx, dir);
+            }
+        } else if let Some(s) = &self.shown {
+            self.browsing = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} – Gyro", s.name)));
+        }
+    }
+
+    /// The folder view: the tiles in rows. Drag one to turn its model, double-click one to open it.
+    fn folder_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(f) = &mut self.folder else {
+            return;
+        };
+        let current = self.file.as_ref().map(|(p, _)| p.as_path());
+        let mut open = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(14.0);
+            ui.horizontal_wrapped(|ui| {
+                for i in 0..f.files.len() {
+                    let size = Vec2::new(TILE, TILE + 24.0); // the name under the picture
+                    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+                    let pic = egui::Rect::from_min_size(rect.min, Vec2::splat(TILE));
+                    gradient(ui.painter(), pic);
+                    if resp.drag_started_by(PointerButton::Primary)
+                        && f.live.as_ref().is_none_or(|l| l.index != i)
+                    {
+                        f.turn(ctx, i);
+                    }
+                    let (mut turned, mut busy) = (false, false);
+                    if let Some(l) = f.live.as_mut().filter(|l| l.index == i) {
+                        if resp.dragged_by(PointerButton::Primary) {
+                            let d = resp.drag_delta();
+                            l.view.yaw += d.x * 0.01;
+                            l.view.pitch = (l.view.pitch + d.y * 0.01).clamp(-FRAC_PI_2, FRAC_PI_2);
+                        }
+                        busy = l.rx.is_some();
+                        if let Some((s, zoom, mid)) = &l.model {
+                            let (mv, proj) = matrices(&l.view, s, 1.0, false);
+                            let proj = mul(&reframe(*zoom, *mid), &proj);
+                            let look = Look {
+                                flat: false,
+                                grid: false,
+                                edges: false,
+                                plane: [0.0; 4],
+                            };
+                            let gpu = self.tile_gpu.clone();
+                            let paint = egui_glow::CallbackFn::new(move |_, painter| {
+                                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, look)
+                            });
+                            ui.painter().add(egui::PaintCallback {
+                                rect: pic,
+                                callback: Arc::new(paint),
+                            });
+                            turned = true;
+                        }
+                    }
+                    let name = f.files[i].file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    resp = resp.on_hover_text(&name);
+                    match &f.pics[i] {
+                        _ if turned => {}
+                        Some(Ok(tex)) => {
+                            // fitted, keeping its shape: SolidCraft's saved pictures are wider than high
+                            let res = tex.resolution_vec2();
+                            let fit = res * (TILE / res.max_elem());
+                            let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                            let at = egui::Rect::from_center_size(pic.center(), fit);
+                            ui.painter().image(tex.id(), at, uv, Color32::WHITE);
+                        }
+                        Some(Err(e)) => {
+                            let weak = ui.visuals().weak_text_color();
+                            ui.painter().text(pic.center(), Align2::CENTER_CENTER, "no picture", FontId::proportional(13.0), weak);
+                            resp = resp.on_hover_text(e);
+                        }
+                        None => busy = true,
+                    }
+                    if busy {
+                        egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(pic.center(), Vec2::splat(24.0)));
+                    }
+                    let wrap = Some(egui::TextWrapMode::Truncate);
+                    let galley = egui::WidgetText::from(name).into_galley(ui, wrap, TILE, egui::TextStyle::Body);
+                    let at = egui::pos2(pic.center().x - galley.size().x / 2.0, pic.bottom() + 4.0);
+                    ui.painter().galley(at, galley, ui.visuals().text_color());
+                    // the file the model view has, and the tile under the pointer
+                    let here = current == Some(f.files[i].as_path());
+                    if here || resp.hovered() {
+                        let v = ui.visuals();
+                        let c = if here { v.selection.stroke.color } else { v.weak_text_color() };
+                        ui.painter().rect_stroke(pic, 0.0, egui::Stroke::new(1.5, c), egui::StrokeKind::Outside);
+                    }
+                    if here && f.seek {
+                        resp.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    if resp.double_clicked() {
+                        open = Some(f.files[i].clone());
+                    }
+                }
+            });
+        });
+        f.seek = false;
+        if let Some(p) = open {
+            self.browsing = false;
+            self.open(ctx, Some(p));
+        }
+    }
 }
 
 impl eframe::App for Gyro {
@@ -326,42 +598,49 @@ impl eframe::App for Gyro {
         }
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
         {
-            self.open(&ctx, Some(p));
+            self.show_path(&ctx, p);
         }
-        // ←/→: the 3D file before or after this one in its folder. Not while one is loading: a held
-        // key would start a read (maybe a SolidCraft or Blender run) for every file it passes.
-        let step = ctx.input(|i| {
-            i.key_pressed(Key::ArrowRight) as isize - i.key_pressed(Key::ArrowLeft) as isize
-        });
-        if step != 0
-            && self.rx.is_none()
-            && let Some(p) = self.file.as_ref().and_then(|(f, _)| neighbour(f, step))
-        {
-            self.open(&ctx, Some(p));
+        self.receive_folder(&ctx);
+        if ctx.input(|i| i.key_pressed(Key::F)) {
+            self.flip_folder(&ctx);
         }
-        if let Some(&(_, yaw, pitch)) = VIEWS.iter().find(|v| ctx.input(|i| i.key_pressed(v.0))) {
-            self.view = View { yaw, pitch, ..HOME };
-        }
-        if ctx.input(|i| i.key_pressed(Key::Num5)) {
-            self.flat = !self.flat;
-        }
-        if ctx.input(|i| i.key_pressed(Key::G)) {
-            self.grid = !self.grid;
-        }
-        if ctx.input(|i| i.key_pressed(Key::A)) {
-            self.axes = !self.axes;
-        }
-        if ctx.input(|i| i.key_pressed(Key::E)) {
-            self.edges = !self.edges;
-        }
-        if ctx.input(|i| i.key_pressed(Key::C)) {
-            self.cut = self.cut.xor(Some(0.5));
-        }
-        if let Some(c) = &mut self.cut {
+        // the model view's keys
+        if !self.browsing {
+            // ←/→: the 3D file before or after this one in its folder. Not while one is loading: a held
+            // key would start a read (maybe a SolidCraft or Blender run) for every file it passes.
             let step = ctx.input(|i| {
-                i.key_pressed(Key::ArrowUp) as i32 - i.key_pressed(Key::ArrowDown) as i32
+                i.key_pressed(Key::ArrowRight) as isize - i.key_pressed(Key::ArrowLeft) as isize
             });
-            *c = (*c + step as f32 * 0.02).clamp(0.0, 1.0);
+            if step != 0
+                && self.rx.is_none()
+                && let Some(p) = self.file.as_ref().and_then(|(f, _)| neighbour(f, step))
+            {
+                self.open(&ctx, Some(p));
+            }
+            if let Some(&(_, yaw, pitch)) = VIEWS.iter().find(|v| ctx.input(|i| i.key_pressed(v.0))) {
+                self.view = View { yaw, pitch, ..HOME };
+            }
+            if ctx.input(|i| i.key_pressed(Key::Num5)) {
+                self.flat = !self.flat;
+            }
+            if ctx.input(|i| i.key_pressed(Key::G)) {
+                self.grid = !self.grid;
+            }
+            if ctx.input(|i| i.key_pressed(Key::A)) {
+                self.axes = !self.axes;
+            }
+            if ctx.input(|i| i.key_pressed(Key::E)) {
+                self.edges = !self.edges;
+            }
+            if ctx.input(|i| i.key_pressed(Key::C)) {
+                self.cut = self.cut.xor(Some(0.5));
+            }
+            if let Some(c) = &mut self.cut {
+                let step = ctx.input(|i| {
+                    i.key_pressed(Key::ArrowUp) as i32 - i.key_pressed(Key::ArrowDown) as i32
+                });
+                *c = (*c + step as f32 * 0.02).clamp(0.0, 1.0);
+            }
         }
         // the file saved again (by SolidCraft, a slicer, Blender, ...): read it again
         // shortcut: only the file itself is watched, not its .mtl or .bin; upgrade if those change alone
@@ -380,11 +659,17 @@ impl eframe::App for Gyro {
                 if ui.button("Open…").clicked() {
                     self.open(&ctx, None);
                 }
-                let can_save = self.shown.is_some() && self.saving.is_none();
+                let can_save = self.shown.is_some() && self.saving.is_none() && !self.browsing;
                 if ui.add_enabled(can_save, egui::Button::new("Save picture…")).clicked() {
                     self.save_picture(&ctx);
                 }
-                if let Some(s) = &self.shown {
+                if self.browsing
+                    && let Some(f) = &self.folder
+                {
+                    let name = f.dir.file_name().unwrap_or(f.dir.as_os_str()).to_string_lossy();
+                    let n = f.files.len();
+                    ui.label(format!("{name}   {n} 3D file{}", if n == 1 { "" } else { "s" }));
+                } else if let Some(s) = &self.shown {
                     let z = [0, 1, 2].map(|a| s.max[a] - s.min[a]);
                     let grid = match self.grid {
                         true => format!("   grid {} {}", round_text(grid_step(s.min, s.max, s.z_up)), s.unit),
@@ -399,14 +684,20 @@ impl eframe::App for Gyro {
                         s.name, s.tris, z[0], z[1], z[2], s.unit, s.measure
                     ));
                 }
-                if self.rx.is_some() {
+                // a model being read, or pictures still being drawn in the folder view
+                let drawing = self.browsing && self.folder.as_ref().is_some_and(|f| f.pics.iter().any(Option::is_none));
+                if self.rx.is_some() || drawing {
                     ui.spinner();
                 } else if !self.error.is_empty() {
                     let err = egui::RichText::new(&self.error).color(ui.visuals().error_fg_color);
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · A: axes · E: edges · C: cut, ↑ ↓ move it · ← →: other files";
+                    let help = match (self.browsing, self.shown.is_some()) {
+                        (true, true) => "drag a tile: turn it · double-click: open it · F: back to the model",
+                        (true, false) => "drag a tile: turn it · double-click: open it",
+                        (false, _) => "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · A: axes · E: edges · C: cut, ↑ ↓ move it · ← →: other files · F: folder",
+                    };
                     // cut short (full text on hover) when the file's numbers need the room
                     ui.add(egui::Label::new(egui::RichText::new(help).weak()).truncate());
                 });
@@ -414,21 +705,13 @@ impl eframe::App for Gyro {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            if self.browsing {
+                self.folder_ui(ui, &ctx);
+                return;
+            }
             let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
             self.view_rect = rect;
-            let [top, bottom] = BG.map(|[r, g, b]| Color32::from_rgb(r, g, b));
-            let mut bg = egui::Mesh::default();
-            for (p, c) in [
-                (rect.left_top(), top),
-                (rect.right_top(), top),
-                (rect.right_bottom(), bottom),
-                (rect.left_bottom(), bottom),
-            ] {
-                bg.colored_vertex(p, c);
-            }
-            bg.add_triangle(0, 1, 2);
-            bg.add_triangle(0, 2, 3);
-            ui.painter().add(bg);
+            gradient(ui.painter(), rect);
             let Some(s) = &self.shown else {
                 let hint = "Open a 3D file: STL, 3MF, OBJ, PLY, glTF, STEP, IGES, FBX, SolidCraft and more";
                 ui.painter().text(
@@ -557,17 +840,44 @@ fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// The viewer's background gradient (`BG`) over `rect`.
+fn gradient(painter: &egui::Painter, rect: egui::Rect) {
+    let [top, bottom] = BG.map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    let mut bg = egui::Mesh::default();
+    for (p, c) in [
+        (rect.left_top(), top),
+        (rect.right_top(), top),
+        (rect.right_bottom(), bottom),
+        (rect.left_bottom(), bottom),
+    ] {
+        bg.colored_vertex(p, c);
+    }
+    bg.add_triangle(0, 1, 2);
+    bg.add_triangle(0, 2, 3);
+    painter.add(bg);
+}
+
 /// The 3D file `step` places after `path` in its folder (before it if negative), going round at
-/// the ends. Hidden files are skipped, as in Files.
+/// the ends.
+fn neighbour(path: &Path, step: isize) -> Option<PathBuf> {
+    let files = folder_files(path.parent()?);
+    // a file that is gone (or hidden) still has neighbours: the ones around where it would sort
+    let i = match files.binary_search_by_key(&name_key(path), |p| name_key(p)) {
+        Ok(i) => i as isize + step,
+        Err(i) => i as isize + step - (step > 0) as isize,
+    };
+    let n = files.len() as isize;
+    (n > 0).then(|| files[i.rem_euclid(n) as usize].clone())
+}
+
+/// The 3D files in `dir`, in the order ← and → go through them. Hidden files are skipped, as in
+/// Files.
 // shortcut: case-blind name order, so part10 comes before part2 (Files sorts numbers by value);
 // upgrade if that order gets in the way
-fn neighbour(path: &Path, step: isize) -> Option<PathBuf> {
-    let key = |p: &Path| {
-        p.file_name()
-            .map(|n| (n.to_string_lossy().to_lowercase(), n.to_owned()))
-    };
-    let mut files: Vec<PathBuf> = std::fs::read_dir(path.parent()?)
-        .ok()?
+fn folder_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
         .filter_map(|e| Some(e.ok()?.path()))
         .filter(|p| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
@@ -578,14 +888,22 @@ fn neighbour(path: &Path, step: isize) -> Option<PathBuf> {
             !name.starts_with('.') && load::EXTS.contains(&ext.as_str()) && p.is_file()
         })
         .collect();
-    files.sort_by_cached_key(|p| key(p));
-    // a file that is gone (or hidden) still has neighbours: the ones around where it would sort
-    let i = match files.binary_search_by_key(&key(path), |p| key(p)) {
-        Ok(i) => i as isize + step,
-        Err(i) => i as isize + step - (step > 0) as isize,
-    };
-    let n = files.len() as isize;
-    (n > 0).then(|| files[i.rem_euclid(n) as usize].clone())
+    files.sort_by_cached_key(|p| name_key(p));
+    files
+}
+
+/// Names compared case-blind; the exact name settles ties.
+fn name_key(p: &Path) -> Option<(String, std::ffi::OsString)> {
+    p.file_name()
+        .map(|n| (n.to_string_lossy().to_lowercase(), n.to_owned()))
+}
+
+/// Zooms and moves what `proj` puts on screen, so a turned tile starts as its picture frames it
+/// (`render::frame`).
+fn reframe(zoom: f32, mid: [f32; 2]) -> M4 {
+    let mut m = move_scale([0.0; 3], 1.0);
+    (m[0], m[5], m[12], m[13]) = (zoom, zoom, -zoom * mid[0], -zoom * mid[1]);
+    m
 }
 
 /// Model-view and projection: fit the model in a unit sphere, stand it up, turn it, step back.
@@ -1005,7 +1323,49 @@ mod tests {
             "a file that is gone still has neighbours"
         );
         assert_eq!(next("c.stl", -1).as_deref(), Some("B.obj"));
+        let tiles: Vec<_> = folder_files(&dir)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(tiles, ["a.stl", "B.obj", "d.STL"], "the folder view, in the same order");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_turned_tile_starts_as_its_picture_frames_it() {
+        // a long, low box: pictures fit what is drawn, not the bounding sphere, so the tile must too
+        let mut m = load::Mesh {
+            max: [100.0, 10.0, 4.0],
+            z_up: true,
+            ..Default::default()
+        };
+        m.pos = (0..8)
+            .map(|i| [0, 1, 2].map(|a| if i >> a & 1 == 1 { m.max[a] } else { 0.0 }))
+            .collect();
+        let (zoom, mid) = render::frame(&m);
+        let s = Shown {
+            name: String::new(),
+            path: PathBuf::new(),
+            tris: 0,
+            min: m.min,
+            max: m.max,
+            unit: "",
+            z_up: true,
+            measure: String::new(),
+        };
+        let (mv, proj) = matrices(&HOME, &s, 1.0, false);
+        let all = mul(&mul(&reframe(zoom, mid), &proj), &mv);
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in &m.pos {
+            let c: [f32; 4] =
+                std::array::from_fn(|r| all[r] * p[0] + all[4 + r] * p[1] + all[8 + r] * p[2] + all[12 + r]);
+            for k in 0..2 {
+                (lo[k], hi[k]) = (lo[k].min(c[k] / c[3]), hi[k].max(c[k] / c[3]));
+            }
+        }
+        let span = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        assert!((span - 2.0 * (1.0 - 2.0 * render::MARGIN)).abs() < 1e-4, "fills it but the margins: {span}");
+        assert!((lo[0] + hi[0]).abs() < 1e-4 && (lo[1] + hi[1]).abs() < 1e-4, "centred: {lo:?} {hi:?}");
     }
 
     #[test]
