@@ -20,6 +20,8 @@ Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click
 
 Keys: ← and → open the previous and next 3D file in the same folder (by name; hidden files are skipped).
 
+When the open file changes on disk (saved again in SolidCraft, a slicer or Blender), Gyro reads it again and keeps the view.
+
 Sizes: STL, CAD and SolidCraft files in mm, 3MF in its own unit, glTF in metres, the others in the file's own numbers.
 
 ## Build and install

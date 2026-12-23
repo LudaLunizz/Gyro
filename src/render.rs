@@ -17,6 +17,7 @@ pub fn thumbnail(m: &Mesh, size: u32) -> image::RgbaImage {
     let w = (size * ss) as usize;
     let s = Shown {
         name: String::new(),
+        path: Default::default(),
         tris: 0,
         min: m.min,
         max: m.max,

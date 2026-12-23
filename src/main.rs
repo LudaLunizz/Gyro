@@ -12,10 +12,12 @@ use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime};
 
 type M4 = [f32; 16]; // column-major, as OpenGL wants it
-/// The file and what came of reading it; None when the open dialog was closed.
-type Loaded = Option<(PathBuf, Result<load::Mesh, String>)>;
+/// The file, its time when reading began and what came of reading it; None when the open dialog
+/// was closed.
+type Loaded = Option<(PathBuf, Option<SystemTime>, Result<load::Mesh, String>)>;
 
 /// The viewer's background, top and bottom: a soft studio gradient, light enough that black
 /// materials still stand out. Thumbnails get it too (`backdrop`).
@@ -144,6 +146,7 @@ struct View {
 /// What is on screen now.
 struct Shown {
     name: String,
+    path: PathBuf,
     tris: usize,
     min: [f32; 3],
     max: [f32; 3],
@@ -155,8 +158,9 @@ struct Gyro {
     gpu: Arc<Mutex<Gpu>>,
     rx: Option<mpsc::Receiver<Loaded>>,
     shown: Option<Shown>,
-    /// The file read last, shown or not: ←/→ go on from it.
-    file: Option<PathBuf>,
+    /// The file read last, shown or not, and its time when reading began: ←/→ go on from it,
+    /// a newer time reads it again.
+    file: Option<(PathBuf, Option<SystemTime>)>,
     error: String,
     view: View,
 }
@@ -193,8 +197,10 @@ impl Gyro {
             let msg = path.map(|p| {
                 // absolute, so ←/→ also find the folder of a file named on the command line
                 let p = std::path::absolute(&p).unwrap_or(p);
+                // taken first, so a save during the read leaves a newer time and is read too
+                let time = modified(&p);
                 let read = load::load(&p);
-                (p, read)
+                (p, time, read)
             });
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -206,7 +212,7 @@ impl Gyro {
             return;
         };
         self.rx = None;
-        let Some((path, read)) = msg else {
+        let Some((path, time, read)) = msg else {
             self.error.clear(); // the dialog was closed
             return;
         };
@@ -217,9 +223,14 @@ impl Gyro {
             .into_owned();
         match read {
             Ok(mut m) => {
+                // the same file read again keeps the view; another one starts from home
+                if self.shown.as_ref().is_none_or(|s| s.path != path) {
+                    self.view = HOME;
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
                 self.shown = Some(Shown {
                     name,
+                    path: path.clone(),
                     tris: m.idx.len() / 3,
                     min: m.min,
                     max: m.max,
@@ -228,12 +239,11 @@ impl Gyro {
                 });
                 self.error = std::mem::take(&mut m.note);
                 self.gpu.lock().unwrap().pending = Some(m);
-                self.view = HOME;
             }
             // the model before stays on screen, so say which file failed
             Err(e) => self.error = format!("{name}: {e}"),
         }
-        self.file = Some(path);
+        self.file = Some((path, time));
     }
 }
 
@@ -252,9 +262,20 @@ impl eframe::App for Gyro {
         });
         if step != 0
             && self.rx.is_none()
-            && let Some(p) = self.file.as_deref().and_then(|f| neighbour(f, step))
+            && let Some(p) = self.file.as_ref().and_then(|(f, _)| neighbour(f, step))
         {
             self.open(&ctx, Some(p));
+        }
+        // the file saved again (by SolidCraft, a slicer, Blender, ...): read it again
+        // shortcut: only the file itself is watched, not its .mtl or .bin; upgrade if those change alone
+        if self.rx.is_none()
+            && let Some((f, t)) = &self.file
+        {
+            ctx.request_repaint_after(Duration::from_secs(1)); // so the time is looked at each second
+            if modified(f).is_some_and(|m| Some(m) != *t) {
+                let f = f.clone();
+                self.open(&ctx, Some(f));
+            }
         }
 
         egui::Panel::top("bar").show(ui, |ui| {
@@ -337,6 +358,10 @@ impl eframe::App for Gyro {
             });
         });
     }
+}
+
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
 /// The 3D file `step` places after `path` in its folder (before it if negative), going round at
@@ -646,6 +671,7 @@ mod tests {
     fn home_view_fits_the_model_and_keeps_z_up() {
         let s = Shown {
             name: String::new(),
+            path: PathBuf::new(),
             tris: 0,
             min: [0.0; 3],
             max: [2.0, 4.0, 6.0],
