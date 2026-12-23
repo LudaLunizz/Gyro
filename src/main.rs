@@ -175,6 +175,8 @@ struct Gyro {
     view: View,
     /// No perspective (key 5); kept through view keys and other files.
     flat: bool,
+    /// The floor grid (key G).
+    grid: bool,
 }
 
 impl Gyro {
@@ -188,6 +190,7 @@ impl Gyro {
             error: String::new(),
             view: HOME,
             flat: false,
+            grid: true,
         };
         if let Some(f) = file {
             app.open(&cc.egui_ctx, Some(f));
@@ -289,6 +292,9 @@ impl eframe::App for Gyro {
         if ctx.input(|i| i.key_pressed(Key::Num5)) {
             self.flat = !self.flat;
         }
+        if ctx.input(|i| i.key_pressed(Key::G)) {
+            self.grid = !self.grid;
+        }
         // the file saved again (by SolidCraft, a slicer, Blender, ...): read it again
         // shortcut: only the file itself is watched, not its .mtl or .bin; upgrade if those change alone
         if self.rx.is_none()
@@ -308,8 +314,12 @@ impl eframe::App for Gyro {
                 }
                 if let Some(s) = &self.shown {
                     let z = [0, 1, 2].map(|a| s.max[a] - s.min[a]);
+                    let grid = match self.grid {
+                        true => format!("   grid {} {}", round_text(grid_step(s.min, s.max, s.z_up)), s.unit),
+                        false => String::new(),
+                    };
                     ui.label(format!(
-                        "{}   {} triangles   {:.2} × {:.2} × {:.2} {}   {}",
+                        "{}   {} triangles   {:.2} × {:.2} × {:.2} {}   {}{grid}",
                         s.name, s.tris, z[0], z[1], z[2], s.unit, s.measure
                     ));
                 }
@@ -320,7 +330,7 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · arrow keys: other files";
+                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · arrow keys: other files";
                     // cut short (full text on hover) when the file's numbers need the room
                     ui.add(egui::Label::new(egui::RichText::new(help).weak()).truncate());
                 });
@@ -354,7 +364,7 @@ impl eframe::App for Gyro {
                 return;
             };
             let aspect = rect.aspect_ratio();
-            let flat = self.flat;
+            let (flat, grid) = (self.flat, self.grid);
             let v = &mut self.view;
             let d = resp.drag_delta();
             if resp.dragged_by(PointerButton::Primary) {
@@ -376,7 +386,7 @@ impl eframe::App for Gyro {
             let (mv, proj) = matrices(v, s, aspect, flat);
             let gpu = self.gpu.clone();
             let paint = egui_glow::CallbackFn::new(move |_, painter| {
-                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, flat)
+                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, flat, grid)
             });
             ui.painter().add(egui::PaintCallback {
                 rect,
@@ -384,6 +394,51 @@ impl eframe::App for Gyro {
             });
         });
     }
+}
+
+/// The floor grid's square: about a tenth of the model's footprint, rounded to 1, 2 or 5 times a
+/// power of ten, in the file's units.
+fn grid_step(min: [f32; 3], max: [f32; 3], z_up: bool) -> f32 {
+    let (a, b) = if z_up { (0, 1) } else { (0, 2) };
+    let span = (max[a] - min[a]).max(max[b] - min[b]);
+    let want = if span > 0.0 { span / 10.0 } else { 0.1 };
+    let base = 10f32.powf(want.log10().floor());
+    [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|k| k * base)
+        .find(|&s| s >= want * 0.999) // 0.999: log10 rounding must not skip an exact 1, 2 or 5
+        .unwrap_or(10.0 * base)
+}
+
+/// A grid square for the top bar: 0.05, not 0.049999997.
+fn round_text(x: f32) -> String {
+    let places = (-x.log10() - 1e-3).ceil().max(0.0) as usize; // 1e-3: 0.1 may log as -1.0000001
+    format!("{x:.places$}")
+}
+
+/// The floor grid as line ends: squares of `grid_step` on the plane of the model's lowest point,
+/// two squares past it on each side.
+// shortcut: the floor is the model's lowest point, not the file's zero; upgrade if printer beds should show
+fn grid(min: [f32; 3], max: [f32; 3], z_up: bool) -> Vec<[f32; 3]> {
+    let (a, b, up) = if z_up { (0, 1, 2) } else { (0, 2, 1) };
+    let step = grid_step(min, max, z_up);
+    let lo = [a, b].map(|k| (min[k] / step).floor() as i64 - 2);
+    let hi = [a, b].map(|k| (max[k] / step).ceil() as i64 + 2);
+    // a hair under the model, so its bottom face hides the lines under it
+    let floor = min[up] - step * 1e-3;
+    let at = |x: i64, y: i64| {
+        let mut p = [floor; 3];
+        (p[a], p[b]) = (x as f32 * step, y as f32 * step);
+        p
+    };
+    let mut ends = Vec::new();
+    for x in lo[0]..=hi[0] {
+        ends.extend([at(x, lo[1]), at(x, hi[1])]);
+    }
+    for y in lo[1]..=hi[1] {
+        ends.extend([at(lo[0], y), at(hi[0], y)]);
+    }
+    ends
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {
@@ -555,12 +610,31 @@ void main() {
     o_col = vec4(min(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0), 1.0);
 }";
 
-/// GPU side: one shader and one mesh.
+const GRID_VS: &str = "
+in vec3 a_pos;
+uniform mat4 u_mv;
+uniform mat4 u_proj;
+void main() {
+    gl_Position = u_proj * u_mv * vec4(a_pos, 1.0);
+}";
+
+const GRID_FS: &str = "
+precision highp float;
+out vec4 o_col;
+void main() {
+    o_col = vec4(1.0, 1.0, 1.0, 0.16);
+}";
+
+/// GPU side: the model's shader and mesh, and the floor grid's.
 struct Gpu {
     prog: glow::Program,
     vao: glow::VertexArray,
     bufs: [glow::Buffer; 4],
     count: i32,
+    grid_prog: glow::Program,
+    grid_vao: glow::VertexArray,
+    grid_buf: glow::Buffer,
+    grid_count: i32,
     /// Uploaded on the next paint, where the GL context is current.
     pending: Option<load::Mesh>,
 }
@@ -571,9 +645,9 @@ impl Gpu {
         if !ver.is_new_shader_interface() {
             return Err("Gyro needs OpenGL 3 or newer".into());
         }
-        unsafe {
+        let program = |vs: &str, fs: &str, attrs: &[&str]| unsafe {
             let prog = gl.create_program()?;
-            for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
+            for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
                 let sh = gl.create_shader(kind)?;
                 gl.shader_source(sh, &format!("{}\n{src}", ver.version_declaration()));
                 gl.compile_shader(sh);
@@ -583,13 +657,18 @@ impl Gpu {
                 gl.attach_shader(prog, sh);
                 gl.delete_shader(sh);
             }
-            gl.bind_attrib_location(prog, 0, "a_pos");
-            gl.bind_attrib_location(prog, 1, "a_col");
-            gl.bind_attrib_location(prog, 2, "a_nrm");
+            for (i, a) in attrs.iter().enumerate() {
+                gl.bind_attrib_location(prog, i as u32, a);
+            }
             gl.link_program(prog);
             if !gl.get_program_link_status(prog) {
                 return Err(gl.get_program_info_log(prog));
             }
+            Ok(prog)
+        };
+        let prog = program(VS, FS, &["a_pos", "a_col", "a_nrm"])?;
+        let grid_prog = program(GRID_VS, GRID_FS, &["a_pos"])?;
+        unsafe {
             let bufs = [
                 gl.create_buffer()?,
                 gl.create_buffer()?,
@@ -601,12 +680,16 @@ impl Gpu {
                 vao: gl.create_vertex_array()?,
                 bufs,
                 count: 0,
+                grid_prog,
+                grid_vao: gl.create_vertex_array()?,
+                grid_buf: gl.create_buffer()?,
+                grid_count: 0,
                 pending: None,
             })
         }
     }
 
-    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4, flat: bool) {
+    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4, flat: bool, grid: bool) {
         unsafe {
             if let Some(m) = self.pending.take() {
                 gl.bind_vertex_array(Some(self.vao));
@@ -643,6 +726,19 @@ impl Gpu {
                 gl.bind_vertex_array(None);
                 gl.bind_buffer(glow::ARRAY_BUFFER, None);
                 self.count = m.idx.len() as i32;
+                let ends = self::grid(m.min, m.max, m.z_up);
+                gl.bind_vertex_array(Some(self.grid_vao));
+                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grid_buf));
+                gl.buffer_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&ends),
+                    glow::STATIC_DRAW,
+                );
+                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 0, 0);
+                gl.enable_vertex_attrib_array(0);
+                gl.bind_vertex_array(None);
+                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                self.grid_count = ends.len() as i32;
             }
             if self.count == 0 {
                 return;
@@ -667,6 +763,23 @@ impl Gpu {
             );
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
+            if grid {
+                // after the model, faint, and hidden where the model is in front
+                gl.use_program(Some(self.grid_prog));
+                for (name, m) in [("u_mv", mv), ("u_proj", proj)] {
+                    gl.uniform_matrix_4_f32_slice(
+                        gl.get_uniform_location(self.grid_prog, name).as_ref(),
+                        false,
+                        m,
+                    );
+                }
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+                gl.depth_mask(false);
+                gl.bind_vertex_array(Some(self.grid_vao));
+                gl.draw_arrays(glow::LINES, 0, self.grid_count);
+                gl.depth_mask(true);
+            }
             gl.bind_vertex_array(None);
         }
     }
@@ -785,6 +898,26 @@ mod tests {
         assert_eq!(nearest(Key::Num1), [0., -1., 0.], "front = the -Y side of a Z-up model");
         assert_eq!(nearest(Key::Num2), [1., 0., 0.], "right side = +X");
         assert_eq!(nearest(Key::Num3), [0., 0., 1.], "top = +Z");
+    }
+
+    #[test]
+    fn grid_squares_are_round_numbers_under_the_model() {
+        let step = |w: f32| grid_step([0.0; 3], [w, w / 2.0, 7.0], true);
+        assert_eq!(step(20.0), 2.0);
+        assert_eq!(step(150.0), 20.0);
+        assert_eq!(step(10.0), 1.0, "an exact 1 stays 1");
+        assert!((step(0.3) - 0.05).abs() < 1e-6);
+        assert_eq!(step(0.0), 0.1, "a flat point still gets a grid");
+        let texts = [0.3, 0.003, 1.0, 0.01, 20.0, 1e4].map(|w| round_text(step(w)));
+        assert_eq!(texts, ["0.05", "0.0005", "0.1", "0.001", "2", "1000"]);
+        let (min, max) = ([3.0, -1.0, 2.0], [9.0, 4.0, 5.0]);
+        let ends = grid(min, max, true);
+        assert!(ends.iter().all(|p| p[2] < 2.0 && p[2] > 1.99), "on the floor, just under the model");
+        let lo = ends.iter().fold([f32::MAX; 2], |m, p| [m[0].min(p[0]), m[1].min(p[1])]);
+        let hi = ends.iter().fold([f32::MIN; 2], |m, p| [m[0].max(p[0]), m[1].max(p[1])]);
+        assert!(lo[0] < 3.0 && lo[1] < -1.0 && hi[0] > 9.0 && hi[1] > 4.0, "past the footprint");
+        let y_up = grid([0.0; 3], [1.0, 3.0, 1.0], false);
+        assert!(y_up.iter().all(|p| p[1] < 0.0 && p[1] > -0.01), "Y-up files: floor is the lowest Y");
     }
 
     #[test]
