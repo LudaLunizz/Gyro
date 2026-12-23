@@ -179,6 +179,8 @@ struct Gyro {
     grid: bool,
     /// The X, Y, Z sign in the corner (key A).
     axes: bool,
+    /// Sharp and open edges as lines (key E).
+    edges: bool,
     /// The section cut (key C), as a share of the model's height from its bottom; None when off.
     cut: Option<f32>,
 }
@@ -196,6 +198,7 @@ impl Gyro {
             flat: false,
             grid: true,
             axes: true,
+            edges: false,
             cut: None,
         };
         if let Some(f) = file {
@@ -221,8 +224,9 @@ impl Gyro {
                 let p = std::path::absolute(&p).unwrap_or(p);
                 // taken first, so a save during the read leaves a newer time and is read too
                 let time = modified(&p);
-                let read = load::load(&p).map(|m| {
+                let read = load::load(&p).map(|mut m| {
                     let k = m.measure();
+                    m.edges = m.edge_lines();
                     (m, k)
                 });
                 (p, time, read)
@@ -304,6 +308,9 @@ impl eframe::App for Gyro {
         if ctx.input(|i| i.key_pressed(Key::A)) {
             self.axes = !self.axes;
         }
+        if ctx.input(|i| i.key_pressed(Key::E)) {
+            self.edges = !self.edges;
+        }
         if ctx.input(|i| i.key_pressed(Key::C)) {
             self.cut = self.cut.xor(Some(0.5));
         }
@@ -352,7 +359,7 @@ impl eframe::App for Gyro {
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · A: axes · C: cut, ↑ ↓ move it · ← →: other files";
+                    let help = "drag: turn · right-drag: move · scroll: zoom · double-click or 0: reset · 1 2 3: front, side, top · 5: flat view · G: grid · A: axes · E: edges · C: cut, ↑ ↓ move it · ← →: other files";
                     // cut short (full text on hover) when the file's numbers need the room
                     ui.add(egui::Label::new(egui::RichText::new(help).weak()).truncate());
                 });
@@ -386,8 +393,13 @@ impl eframe::App for Gyro {
                 return;
             };
             let aspect = rect.aspect_ratio();
-            let (flat, grid, axes) = (self.flat, self.grid, self.axes);
-            let plane = self.cut.map_or([0.0; 4], |c| cut_plane(s, c));
+            let (flat, axes) = (self.flat, self.axes);
+            let look = Look {
+                flat,
+                grid: self.grid,
+                edges: self.edges,
+                plane: self.cut.map_or([0.0; 4], |c| cut_plane(s, c)),
+            };
             let v = &mut self.view;
             let d = resp.drag_delta();
             if resp.dragged_by(PointerButton::Primary) {
@@ -418,7 +430,7 @@ impl eframe::App for Gyro {
             }
             let gpu = self.gpu.clone();
             let paint = egui_glow::CallbackFn::new(move |_, painter| {
-                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, flat, grid, plane)
+                gpu.lock().unwrap().paint(painter.gl(), &mv, &proj, look)
             });
             ui.painter().add(egui::PaintCallback {
                 rect,
@@ -674,31 +686,51 @@ void main() {
     o_col = vec4(min(pow(max(c, 0.0), vec3(1.0 / 2.2)), 1.0), 1.0);
 }";
 
-const GRID_VS: &str = "
+// the floor grid and the edge lines
+const LINE_VS: &str = "
 in vec3 a_pos;
 uniform mat4 u_mv;
 uniform mat4 u_proj;
+uniform vec4 u_plane;
+out float v_cut;
 void main() {
+    v_cut = dot(u_plane, vec4(a_pos, 1.0));
     gl_Position = u_proj * u_mv * vec4(a_pos, 1.0);
 }";
 
-const GRID_FS: &str = "
+const LINE_FS: &str = "
 precision highp float;
+in float v_cut;
+uniform vec4 u_col;
 out vec4 o_col;
 void main() {
-    o_col = vec4(1.0, 1.0, 1.0, 0.16);
+    if (v_cut > 0.0) discard; // above the section cut
+    o_col = u_col;
 }";
 
-/// GPU side: the model's shader and mesh, and the floor grid's.
+/// What to draw besides the model, for `Gpu::paint`.
+#[derive(Clone, Copy)]
+struct Look {
+    flat: bool,
+    grid: bool,
+    edges: bool,
+    /// The section cut (`cut_plane`), 0 when off.
+    plane: [f32; 4],
+}
+
+/// GPU side: the model's shader and mesh, and the lines' shader with the floor grid and the edges.
 struct Gpu {
     prog: glow::Program,
     vao: glow::VertexArray,
     bufs: [glow::Buffer; 4],
     count: i32,
-    grid_prog: glow::Program,
+    line_prog: glow::Program,
     grid_vao: glow::VertexArray,
     grid_buf: glow::Buffer,
     grid_count: i32,
+    edge_vao: glow::VertexArray,
+    edge_buf: glow::Buffer,
+    edge_count: i32,
     /// Uploaded on the next paint, where the GL context is current.
     pending: Option<load::Mesh>,
 }
@@ -731,7 +763,7 @@ impl Gpu {
             Ok(prog)
         };
         let prog = program(VS, FS, &["a_pos", "a_col", "a_nrm"])?;
-        let grid_prog = program(GRID_VS, GRID_FS, &["a_pos"])?;
+        let line_prog = program(LINE_VS, LINE_FS, &["a_pos"])?;
         unsafe {
             let bufs = [
                 gl.create_buffer()?,
@@ -744,16 +776,29 @@ impl Gpu {
                 vao: gl.create_vertex_array()?,
                 bufs,
                 count: 0,
-                grid_prog,
+                line_prog,
                 grid_vao: gl.create_vertex_array()?,
                 grid_buf: gl.create_buffer()?,
                 grid_count: 0,
+                edge_vao: gl.create_vertex_array()?,
+                edge_buf: gl.create_buffer()?,
+                edge_count: 0,
                 pending: None,
             })
         }
     }
 
-    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4, flat: bool, grid: bool, plane: [f32; 4]) {
+    fn paint(&mut self, gl: &glow::Context, mv: &M4, proj: &M4, look: Look) {
+        let lines = |vao, buf, ends: &[[f32; 3]]| unsafe {
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(buf));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(ends), glow::STATIC_DRAW);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 0, 0);
+            gl.enable_vertex_attrib_array(0);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            ends.len() as i32
+        };
         unsafe {
             if let Some(m) = self.pending.take() {
                 gl.bind_vertex_array(Some(self.vao));
@@ -790,19 +835,8 @@ impl Gpu {
                 gl.bind_vertex_array(None);
                 gl.bind_buffer(glow::ARRAY_BUFFER, None);
                 self.count = m.idx.len() as i32;
-                let ends = self::grid(m.min, m.max, m.z_up);
-                gl.bind_vertex_array(Some(self.grid_vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.grid_buf));
-                gl.buffer_data_u8_slice(
-                    glow::ARRAY_BUFFER,
-                    bytemuck::cast_slice(&ends),
-                    glow::STATIC_DRAW,
-                );
-                gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 0, 0);
-                gl.enable_vertex_attrib_array(0);
-                gl.bind_vertex_array(None);
-                gl.bind_buffer(glow::ARRAY_BUFFER, None);
-                self.grid_count = ends.len() as i32;
+                self.grid_count = lines(self.grid_vao, self.grid_buf, &self::grid(m.min, m.max, m.z_up));
+                self.edge_count = lines(self.edge_vao, self.edge_buf, &m.edges);
             }
             if self.count == 0 {
                 return;
@@ -823,28 +857,42 @@ impl Gpu {
             );
             gl.uniform_1_f32(
                 gl.get_uniform_location(self.prog, "u_flat").as_ref(),
-                flat as i32 as f32,
+                look.flat as i32 as f32,
             );
-            gl.uniform_4_f32_slice(gl.get_uniform_location(self.prog, "u_plane").as_ref(), &plane);
+            gl.uniform_4_f32_slice(gl.get_uniform_location(self.prog, "u_plane").as_ref(), &look.plane);
+            if look.edges {
+                // the faces a hair back, so the edge lines on them win the depth test
+                gl.enable(glow::POLYGON_OFFSET_FILL);
+                gl.polygon_offset(1.0, 1.0);
+            }
             gl.bind_vertex_array(Some(self.vao));
             gl.draw_elements(glow::TRIANGLES, self.count, glow::UNSIGNED_INT, 0);
-            if grid {
-                // after the model, faint, and hidden where the model is in front
-                gl.use_program(Some(self.grid_prog));
-                for (name, m) in [("u_mv", mv), ("u_proj", proj)] {
-                    gl.uniform_matrix_4_f32_slice(
-                        gl.get_uniform_location(self.grid_prog, name).as_ref(),
-                        false,
-                        m,
-                    );
-                }
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                gl.depth_mask(false);
-                gl.bind_vertex_array(Some(self.grid_vao));
-                gl.draw_arrays(glow::LINES, 0, self.grid_count);
-                gl.depth_mask(true);
+            gl.disable(glow::POLYGON_OFFSET_FILL);
+            // lines after the model, see-through, and hidden where the model is in front
+            gl.use_program(Some(self.line_prog));
+            for (name, m) in [("u_mv", mv), ("u_proj", proj)] {
+                gl.uniform_matrix_4_f32_slice(
+                    gl.get_uniform_location(self.line_prog, name).as_ref(),
+                    false,
+                    m,
+                );
             }
+            gl.uniform_4_f32_slice(gl.get_uniform_location(self.line_prog, "u_plane").as_ref(), &look.plane);
+            let col = gl.get_uniform_location(self.line_prog, "u_col");
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.depth_mask(false);
+            for (on, vao, count, rgba) in [
+                (look.edges, self.edge_vao, self.edge_count, [0.06, 0.06, 0.07, 0.8]),
+                (look.grid, self.grid_vao, self.grid_count, [1.0, 1.0, 1.0, 0.16]),
+            ] {
+                if on {
+                    gl.uniform_4_f32_slice(col.as_ref(), &rgba);
+                    gl.bind_vertex_array(Some(vao));
+                    gl.draw_arrays(glow::LINES, 0, count);
+                }
+            }
+            gl.depth_mask(true);
             gl.bind_vertex_array(None);
         }
     }
