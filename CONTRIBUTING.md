@@ -17,7 +17,7 @@ Needs a Rust toolchain (edition 2024, Rust 1.95 or newer, for egui) and a C++ co
 
 ## Before you open a pull request
 
-There is no CI yet. Run these and make sure both pass:
+CI runs both on every pull request; run them first and make sure both pass:
 
 ```sh
 cargo clippy --all-targets -- -D warnings
@@ -27,7 +27,7 @@ cargo test
 ## Conventions
 
 - **GitHub Actions are pinned to a full commit SHA** with the version in a
-  comment, once there are any; Dependabot proposes updates.
+  comment; Dependabot proposes updates.
 
 ## Issues and pull requests
 
