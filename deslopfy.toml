@@ -1,0 +1,6 @@
+# Settings for `cargo deslopfy` (https://github.com/Miki000000/deslopfy).
+
+[rules]
+# Every reader error is a sentence shown to the user (beside the file name, on the command line);
+# nothing matches on an error's kind, so turning them into strings is the design.
+flattened-error = { off = "reader errors are sentences shown to the user" }

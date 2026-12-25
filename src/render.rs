@@ -4,8 +4,8 @@
 //! Software renderer for file thumbnails: file managers run thumbnailers in a sandbox with no GPU
 //! and no display, so the picture is drawn on the CPU, lit as the app lights it.
 
-use crate::load::Mesh;
-use crate::{HOME, M4, Shown, matrices};
+use crate::load::{Mesh, cross, dot, sub};
+use crate::{HOME, M4, PERSPECTIVE, Shown, matrices};
 
 /// Share of the picture left clear on each side.
 pub const MARGIN: f32 = 0.04;
@@ -55,6 +55,13 @@ pub fn thumbnail(m: &Mesh, size: u32) -> image::RgbaImage {
                 if l.iter().any(|&v| v < 0.0) {
                     continue;
                 }
+                // screen weights to the triangle's own: a nearer corner covers more of the screen
+                let q = [l[0] / -eye[a][2], l[1] / -eye[b][2], l[2] / -eye[c][2]];
+                let sum = q[0] + q[1] + q[2];
+                if !(sum > 0.0 && sum.is_finite()) {
+                    continue;
+                }
+                let l = q.map(|v| v / sum);
                 let mix = |v: [[f32; 3]; 3]| -> [f32; 3] {
                     std::array::from_fn(|j| l[0] * v[0][j] + l[1] * v[1][j] + l[2] * v[2][j])
                 };
@@ -116,7 +123,7 @@ fn start_view(m: &Mesh) -> (M4, Vec<[f32; 3]>, Vec<[f32; 2]>) {
         z_up: m.z_up,
         measure: String::new(),
     };
-    let (mv, proj) = matrices(&HOME, &s, 1.0, false);
+    let (mv, proj) = matrices(&HOME, &s, 1.0, PERSPECTIVE);
     let eye: Vec<[f32; 3]> = m.pos.iter().map(|&p| xform(&mv, p, 1.0)).collect();
     let flat = eye
         .iter()
@@ -171,22 +178,6 @@ fn xform(m: &M4, p: [f32; 3], w: f32) -> [f32; 3] {
 /// Twice the signed area of a, b, p: which side of a→b the point p is on.
 fn edge(a: [f32; 2], b: [f32; 2], p: [f32; 2]) -> f32 {
     (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
-}
-
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn unit(a: [f32; 3]) -> [f32; 3] {
