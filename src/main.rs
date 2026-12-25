@@ -10,7 +10,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Key, PointerButton, Sense, Vec
 use eframe::{egui_glow, glow, glow::HasContext as _};
 use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
@@ -43,6 +43,10 @@ const VIEWS: [(Key, f32, f32); 4] = [
 fn main() -> eframe::Result {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     if args.first().is_some_and(|a| a.as_os_str() == "--check") {
+        if args.len() < 2 {
+            eprintln!("usage: gyro --check FILE...");
+            std::process::exit(2);
+        }
         let mut failed = false;
         for p in &args[1..] {
             match load::load(p) {
@@ -116,9 +120,9 @@ fn picture(src: &Path, size: u32) -> Result<image::DynamicImage, String> {
     Ok(match load::load(src) {
         Ok(m) if m.note.is_empty() => render::thumbnail(&m, size).into(),
         // a design SolidCraft cannot (fully) rebuild here still has the picture SolidCraft saved with it
-        res => match (load::saved_preview(src), res) {
-            (Some(p), _) => {
-                let img = image::load_from_memory(&p).map_err(|e| e.to_string())?;
+        // (a broken saved picture falls back to the model, as far as it was read)
+        res => match (load::saved_preview(src).and_then(|p| image::load_from_memory(&p).ok()), res) {
+            (Some(img), _) => {
                 // the file manager asks for at most size × size; SolidCraft saves wider pictures
                 if img.width() > size || img.height() > size {
                     img.resize(size, size, image::imageops::FilterType::Triangle)
@@ -176,6 +180,10 @@ const TILE: f32 = 200.0;
 struct Folder {
     dir: PathBuf,
     files: Vec<PathBuf>,
+    /// The files' times when the pictures were started: a file saved since is drawn again.
+    times: Vec<Option<SystemTime>>,
+    /// Tells the picture worker to stop: set when this folder view is replaced.
+    stop: Arc<AtomicBool>,
     /// Each file's picture, or why it has none; None while it is still being drawn.
     pics: Vec<Option<Result<egui::TextureHandle, String>>>,
     /// The pictures, from one worker thread, in file order.
@@ -184,6 +192,12 @@ struct Folder {
     live: Option<Live>,
     /// Bring the open file's tile into sight on the next frame.
     seek: bool,
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// A tile being turned: which one, its view, and once read, its model's box and framing (the
@@ -257,6 +271,9 @@ struct Gyro {
     folder: Option<Folder>,
     /// The folder view is on screen.
     browsing: bool,
+    /// The read in `rx` began with the Open dialog, so its file leaves the folder view; other
+    /// reads leave it when asked for (a slow read must not pull the user out of it later).
+    dialog: bool,
     /// The model of the tile being turned.
     tile_gpu: Arc<Mutex<Gpu>>,
 }
@@ -280,6 +297,7 @@ impl Gyro {
             cut: None,
             folder: None,
             browsing: false,
+            dialog: false,
             tile_gpu: Arc::new(Mutex::new(Gpu::new(gl)?)),
         };
         if let Some(f) = file {
@@ -304,10 +322,15 @@ impl Gyro {
         self.browsing = true;
         let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
+        if let Err(e) = std::fs::read_dir(&dir) {
+            self.error = format!("{}: {e}", dir.display());
+        }
         let files = folder_files(&dir);
+        let times: Vec<_> = files.iter().map(|p| modified(p)).collect();
         if let Some(f) = &mut self.folder
             && f.dir == dir
             && f.files == files
+            && f.times == times
         {
             f.seek = true; // shown before, the pictures are still there
             return;
@@ -317,18 +340,23 @@ impl Gyro {
         let px = (TILE * ctx.pixels_per_point()).round() as u32;
         let (tx, rx) = mpsc::channel();
         let (list, ctx) = (files.clone(), ctx.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
         // shortcut: one worker with no time limit for converters (CONVERT_SECS is for the whole
         // app), so pictures come one by one and a stuck SolidCraft or Blender run holds up the
         // rest; upgrade to a few workers if big folders feel slow
         std::thread::spawn(move || {
             for (i, f) in list.iter().enumerate() {
+                if stopped.load(Ordering::Relaxed) {
+                    return; // another folder took this one's place
+                }
                 let pic = picture(f, px).map(|img| {
                     let img = img.into_rgba8();
                     let size = [img.width() as usize, img.height() as usize];
                     egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw())
                 });
                 if tx.send((i, pic)).is_err() {
-                    return; // another folder took this one's place
+                    return;
                 }
                 ctx.request_repaint();
             }
@@ -337,6 +365,8 @@ impl Gyro {
             pics: vec![None; files.len()],
             dir,
             files,
+            times,
+            stop,
             rx,
             live: None,
             seek: true,
@@ -347,6 +377,7 @@ impl Gyro {
     fn open(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        self.dialog = path.is_none();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let path = path.or_else(|| {
@@ -404,10 +435,13 @@ impl Gyro {
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
-        let Some(msg) = self.rx.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+        let Some(msg) = take(&mut self.rx) else {
             return;
         };
-        self.rx = None;
+        let Some(msg) = msg else {
+            self.error = "the file reader stopped without an answer".into();
+            return;
+        };
         let Some((path, time, read)) = msg else {
             self.error.clear(); // the dialog was closed
             return;
@@ -419,10 +453,11 @@ impl Gyro {
             .into_owned();
         match read {
             Ok((mut m, k)) => {
-                // the same file read again keeps the view; another one starts from home, in the
-                // model view (opened from the folder view too)
+                // the same file read again keeps the view; another one starts from home
                 if self.shown.as_ref().is_none_or(|s| s.path != path) {
                     self.view = HOME;
+                }
+                if self.dialog {
                     self.browsing = false;
                 }
                 if !self.browsing {
@@ -457,10 +492,9 @@ impl Gyro {
             f.pics[i] = Some(pic.map(|img| ctx.load_texture(name, img, egui::TextureOptions::LINEAR)));
         }
         if let Some(l) = &mut f.live
-            && let Some(read) = l.rx.as_ref().and_then(|rx| rx.try_recv().ok())
+            && let Some(read) = take(&mut l.rx)
         {
-            l.rx = None;
-            match read {
+            match read.unwrap_or_else(|| Err("the reader stopped without an answer".into())) {
                 Ok((m, framed)) => {
                     self.tile_gpu.lock().unwrap().pending = Some(m);
                     l.model = Some(framed);
@@ -494,6 +528,9 @@ impl Gyro {
             return;
         };
         let current = self.file.as_ref().map(|(p, _)| p.as_path());
+        if f.files.is_empty() {
+            ui.label("No 3D files in this folder.");
+        }
         let mut open = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(14.0);
@@ -517,7 +554,7 @@ impl Gyro {
                         }
                         busy = l.rx.is_some();
                         if let Some((s, zoom, mid)) = &l.model {
-                            let (mv, proj) = matrices(&l.view, s, 1.0, false);
+                            let (mv, proj) = matrices(&l.view, s, 1.0, PERSPECTIVE);
                             let proj = mul(&reframe(*zoom, *mid), &proj);
                             let look = Look {
                                 flat: false,
@@ -590,8 +627,8 @@ impl eframe::App for Gyro {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
-        if let Some(msg) = self.saving.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.saving = None;
+        if let Some(msg) = take(&mut self.saving) {
+            let msg = msg.unwrap_or_else(|| "saving stopped without an answer".into());
             if !msg.is_empty() {
                 self.error = msg;
             }
@@ -656,7 +693,8 @@ impl eframe::App for Gyro {
 
         egui::Panel::top("bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Open…").clicked() {
+                // one dialog at a time: a second one's file would replace the first one's read
+                if ui.add_enabled(!(self.dialog && self.rx.is_some()), egui::Button::new("Open…")).clicked() {
                     self.open(&ctx, None);
                 }
                 let can_save = self.shown.is_some() && self.saving.is_none() && !self.browsing;
@@ -800,7 +838,7 @@ fn grid(min: [f32; 3], max: [f32; 3], z_up: bool) -> Vec<[f32; 3]> {
     let lo = [a, b].map(|k| (min[k] / step).floor() as i64 - 2);
     let hi = [a, b].map(|k| (max[k] / step).ceil() as i64 + 2);
     // a hair under the model, so its bottom face hides the lines under it (also seen from inside,
-    // through the section cut, where 5e-3 was still too close for the depth buffer)
+    // through the section cut): far enough that the depth buffer keeps them apart
     let floor = min[up] - step * 2e-2;
     let at = |x: i64, y: i64| {
         let mut p = [floor; 3];
@@ -836,7 +874,21 @@ fn cut_plane(s: &Shown, share: f32) -> [f32; 4] {
     p
 }
 
+/// What a worker sent, if it has, and closes `rx`; `Some(None)` when the worker ended without
+/// sending (it panicked), so the window does not wait for it forever.
+fn take<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<Option<T>> {
+    let got = match rx.as_ref()?.try_recv() {
+        Ok(v) => Some(v),
+        Err(mpsc::TryRecvError::Empty) => return None,
+        Err(mpsc::TryRecvError::Disconnected) => None,
+    };
+    *rx = None;
+    Some(got)
+}
+
 fn modified(p: &Path) -> Option<SystemTime> {
+    // lint-allow(swallowed-error): a file that vanished or cannot be read has no time, and the
+    // next read reports why
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
@@ -906,15 +958,15 @@ fn reframe(zoom: f32, mid: [f32; 2]) -> M4 {
     m
 }
 
+/// The `flat` argument of `matrices` for the normal view.
+const PERSPECTIVE: bool = false;
+
 /// Model-view and projection: fit the model in a unit sphere, stand it up, turn it, step back.
 /// `flat` drops the perspective; the model's centre keeps its size on screen.
 fn matrices(v: &View, s: &Shown, aspect: f32, flat: bool) -> (M4, M4) {
     let c = [0, 1, 2].map(|a| (s.min[a] + s.max[a]) / 2.0);
-    let r = (0..3)
-        .map(|a| (s.max[a] - s.min[a]).powi(2))
-        .sum::<f32>()
-        .sqrt()
-        / 2.0;
+    let d = [0, 1, 2].map(|a| s.max[a] - s.min[a]);
+    let r = d[0].hypot(d[1]).hypot(d[2]) / 2.0; // no overflow for huge models, as squares would
     let r = if r > 0.0 { r } else { 1.0 };
     let up = if s.z_up {
         rot_x(-FRAC_PI_2)
@@ -1296,6 +1348,7 @@ mod tests {
 
     #[test]
     fn arrows_go_through_the_folders_3d_files_by_name() {
+        // lint-allow(fixed-temp-path): the process id makes it one folder per run; the test removes it
         let dir = std::env::temp_dir().join(format!("gyro-test-next-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("e.stl")).unwrap(); // a folder, not a file
         for f in ["a.stl", "B.obj", "d.STL", ".hidden.stl", "notes.txt"] {
@@ -1523,5 +1576,20 @@ mod tests {
         assert!((x(true, near) - x(true, back)).abs() < 1e-5, "flat: depth changes nothing");
         let mid = [1.0, 0.0, 0.0];
         assert!((x(true, mid) - x(false, mid)).abs() < 1e-5, "same size at the centre");
+    }
+
+    #[test]
+    fn a_worker_that_ends_without_sending_is_not_waited_for() {
+        let (tx, rx) = mpsc::channel::<u8>();
+        let mut rx = Some(rx);
+        assert_eq!(take(&mut rx), None, "still working");
+        tx.send(7).unwrap();
+        assert_eq!(take(&mut rx), Some(Some(7)));
+        assert!(rx.is_none(), "one answer per read");
+        let (tx, rx) = mpsc::channel::<u8>();
+        let mut rx = Some(rx);
+        drop(tx); // the worker panicked
+        assert_eq!(take(&mut rx), Some(None));
+        assert!(rx.is_none());
     }
 }

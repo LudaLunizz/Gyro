@@ -12,8 +12,10 @@ bin=target/release/gyro
 [ -x "$bin" ] || { echo "build first: cargo build --release" >&2; exit 1; }
 share=${XDG_DATA_HOME:-$HOME/.local/share}
 install -Dm755 "$bin" "$HOME/.local/bin/gyro"
-# the menu entry names the binary by full path: a session PATH may lack ~/.local/bin
-sed "s|^Exec=gyro |Exec=$HOME/.local/bin/gyro |" packaging/gyro.desktop > "$share/applications/gyro.desktop"
+# the menu entry names the binary by full path: a session PATH may lack ~/.local/bin; quoted, as
+# the desktop entry spec wants for a path with spaces
+mkdir -p "$share/applications"
+sed "s|^Exec=gyro |Exec=\"$HOME/.local/bin/gyro\" |" packaging/gyro.desktop > "$share/applications/gyro.desktop"
 install -Dm644 packaging/gyro.svg "$share/icons/hicolor/scalable/apps/gyro.svg"
 install -Dm644 packaging/gyro-mime.xml "$share/mime/packages/gyro.xml"
 install -Dm644 packaging/gyro.thumbnailer "$share/thumbnailers/gyro.thumbnailer"

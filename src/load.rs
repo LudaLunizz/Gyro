@@ -31,6 +31,19 @@ const ID: [f32; 12] = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.];
 const DRACO: &str = "this glTF is packed with Draco";
 /// Nodes a scene may visit: a node listed as its own child must end, not loop for ever.
 const NODES: u32 = 1_000_000;
+/// How deep scene nodes may nest: a node that is its own child would overflow the stack long
+/// before NODES runs out, and that aborts the process, which catch_unwind cannot stop.
+const DEPTH: u32 = 256;
+/// Points a model may have: parts placed many times over can multiply a small file past memory.
+const POINTS: usize = 50_000_000;
+
+/// Errs once the model has more than POINTS points; called after each part is added.
+fn room(m: &Mesh) -> Result<(), String> {
+    if m.pos.len() > POINTS {
+        return Err(format!("the model has more than {} million points", POINTS / 1_000_000));
+    }
+    Ok(())
+}
 /// Seconds a converter may run before it is stopped; 0 = no limit. The thumbnailer sets it.
 pub static CONVERT_SECS: AtomicU64 = AtomicU64::new(0);
 
@@ -54,9 +67,18 @@ pub struct Mesh {
 }
 
 impl Mesh {
-    fn new(z_up: bool, unit: &'static str) -> Self {
+    /// A mesh whose file stands it up along +Z (CAD and printing formats).
+    fn up_z(unit: &'static str) -> Self {
         Self {
-            z_up,
+            z_up: true,
+            unit,
+            ..Default::default()
+        }
+    }
+
+    /// A mesh whose file stands it up along +Y (glTF, OBJ and other scene formats).
+    fn up_y(unit: &'static str) -> Self {
+        Self {
             unit,
             ..Default::default()
         }
@@ -98,9 +120,7 @@ impl Mesh {
             open_edges,
         }
     }
-}
 
-impl Mesh {
     /// One number per vertex, the same for vertices at the same point.
     fn weld(&self) -> Vec<u32> {
         let mut ids = HashMap::with_capacity(self.pos.len());
@@ -120,9 +140,8 @@ impl Mesh {
         let tris = self.idx.as_chunks::<3>().0;
         let normal = |t: &[u32; 3]| {
             let [a, b, c] = t.map(|i| self.pos[i as usize]);
-            let (u, v) = ([0, 1, 2].map(|k| b[k] - a[k]), [0, 1, 2].map(|k| c[k] - a[k]));
-            let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let n = cross(sub(b, a), sub(c, a));
+            let l = len(n);
             n.map(|x| x / l) // NaN for a triangle with no area: never counts as sharp
         };
         // (edge, triangle, its two vertices) for every triangle side
@@ -214,8 +233,13 @@ fn read_any(path: &Path) -> Result<Mesh, String> {
     finish(mesh)
 }
 
+/// A regular file's bytes: a file a model names (mtllib, a glTF buffer) may be /dev/zero or a FIFO.
 fn read(p: &Path) -> Result<Vec<u8>, String> {
-    fs::read(p).map_err(|e| format!("{}: {e}", p.display()))
+    let bytes = || match fs::metadata(p)?.is_file() {
+        true => fs::read(p),
+        false => Err(std::io::Error::other("not a file")),
+    };
+    bytes().map_err(|e| format!("{}: {e}", p.display()))
 }
 
 /// Checks what the GPU will read (file data decides the indices), adds normals, works out the bounds.
@@ -229,6 +253,10 @@ fn finish(mut m: Mesh) -> Result<Mesh, String> {
         return Err(format!(
             "broken file: a triangle uses vertex {i}, but there are only {n}"
         ));
+    }
+    // one inf or NaN point would make the whole model's frame NaN, so nothing at all is drawn
+    if m.pos.iter().flatten().any(|v| !v.is_finite()) {
+        return Err("broken file: a point is not a finite number".into());
     }
     if m.col.len() != n {
         m.col = vec![GREY; n];
@@ -251,17 +279,8 @@ fn finish(mut m: Mesh) -> Result<Mesh, String> {
 fn smooth(m: &mut Mesh) {
     const CREASE: f32 = 0.82; // cos 35°
     // weld equal points: STL repeats them per triangle, and seams in other files split them
-    let mut ids = HashMap::with_capacity(m.pos.len());
-    let weld: Vec<u32> = m
-        .pos
-        .iter()
-        .map(|p| {
-            let n = ids.len() as u32;
-            *ids.entry(p.map(f32::to_bits)).or_insert(n)
-        })
-        .collect();
-    let points = ids.len();
-    drop(ids);
+    let weld = m.weld();
+    let points = weld.iter().max().map_or(0, |&w| w as usize + 1); // ids are handed out in order
     let (face, angle): (Vec<[f32; 3]>, Vec<[f32; 3]>) = m
         .idx
         .as_chunks::<3>()
@@ -294,7 +313,7 @@ fn smooth(m: &mut Mesh) {
     let (mut pos, mut col, mut nrm) = (vec![], vec![], vec![]);
     let mut idx = vec![0u32; m.idx.len()];
     let mut fan: Vec<([f32; 3], f32)> = vec![]; // the different faces at a point, with their summed angle
-    let mut made: Vec<([i8; 4], [u8; 4], u32)> = vec![]; // vertices made for the point
+    let mut made: HashMap<([i8; 4], [u8; 4]), u32> = HashMap::new(); // vertices made for the point
     for w in 0..points {
         let corners = &at[start[w]..start[w + 1]];
         fan.clear();
@@ -309,6 +328,9 @@ fn smooth(m: &mut Mesh) {
             }
         }
         let flat = fan.len() > 1024;
+        if made.capacity() > 1024 {
+            made = HashMap::new(); // clear() costs the capacity, on every later point too
+        }
         made.clear();
         for &c in corners {
             let f = face[c as usize / 3];
@@ -319,27 +341,22 @@ fn smooth(m: &mut Mesh) {
             let n = if len(s) > 0.0 { pack(s) } else { pack(f) };
             let v = m.idx[c as usize] as usize;
             let k = m.col[v];
-            idx[c as usize] = match made.iter().find(|e| e.0 == n && e.1 == k) {
-                Some(e) => e.2,
-                None => {
-                    let o = pos.len() as u32;
-                    pos.push(m.pos[v]);
-                    col.push(k);
-                    nrm.push(n);
-                    made.push((n, k, o));
-                    o
-                }
-            };
+            idx[c as usize] = *made.entry((n, k)).or_insert_with(|| {
+                pos.push(m.pos[v]);
+                col.push(k);
+                nrm.push(n);
+                pos.len() as u32 - 1
+            });
         }
     }
     (m.pos, m.col, m.nrm, m.idx) = (pos, col, nrm, idx);
 }
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -347,7 +364,7 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+pub(crate) fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
@@ -372,18 +389,32 @@ fn pack(n: [f32; 3]) -> [i8; 4] {
 }
 
 fn stl(d: &[u8]) -> Result<Mesh, String> {
-    let mut m = Mesh::new(true, "mm");
+    let mut m = Mesh::up_z("mm");
     let n = d
         .get(80..84)
         .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
-    // binary files may start with "solid" too, so an exact binary size wins
-    if d.starts_with(b"solid") && d.len() != 84 + 50 * n {
+    let text = || -> Result<Vec<[f32; 3]>, String> {
+        let mut pos = vec![];
         for l in String::from_utf8_lossy(d).lines() {
             let mut w = l.split_whitespace();
             if w.next() == Some("vertex") {
-                m.pos.push(three(&mut w)?);
+                pos.push(three(&mut w)?);
             }
         }
+        Ok(pos)
+    };
+    // binary files may start with "solid" too, so an exact binary size wins, and a binary file
+    // padded at the end is one whose text has no points
+    let text = match d.starts_with(b"solid") && d.len() != 84 + 50 * n {
+        true => match text() {
+            Ok(p) if p.is_empty() && n > 0 && d.len() > 84 + 50 * n => None,
+            Err(_) if n > 0 && d.len() > 84 + 50 * n => None,
+            res => Some(res?),
+        },
+        false => None,
+    };
+    if let Some(pos) = text {
+        m.pos = pos;
     } else {
         let tris = d.get(84..84 + 50 * n).ok_or("STL file is cut short")?;
         for t in tris.as_chunks::<50>().0 {
@@ -418,7 +449,7 @@ fn rgb(c: [f32; 3]) -> [u8; 4] {
 }
 
 fn obj(s: &str, dir: &Path) -> Result<Mesh, String> {
-    let mut m = Mesh::new(false, "");
+    let mut m = Mesh::up_y("");
     let mut kd = HashMap::new(); // material colours from the .mtl files
     let mut cur = None; // the colour of the material in use
     let mut tint: Vec<Option<[u8; 4]>> = vec![]; // per corner
@@ -436,11 +467,11 @@ fn obj(s: &str, dir: &Path) -> Result<Mesh, String> {
             }
             Some("f") => {
                 let n = m.pos.len() as i64;
-                // OBJ counts from 1, negative = from the end; bad ones wrap and `finish` rejects them
+                // OBJ counts from 1, negative = from the end; ones past the end are left to `finish`
                 let f = w
                     .map(|t| t.split('/').next().and_then(|i| i.parse::<i64>().ok()))
                     .map(|i| {
-                        i.map(|i| (if i < 0 { n + i } else { i - 1 }) as u32)
+                        i.and_then(|i| u32::try_from(if i < 0 { n + i } else { i - 1 }).ok())
                             .ok_or("bad face in OBJ file")
                     })
                     .collect::<Result<Vec<u32>, _>>()?;
@@ -454,9 +485,10 @@ fn obj(s: &str, dir: &Path) -> Result<Mesh, String> {
                 let rest = l.trim_start()[6..].trim();
                 if let Some(t) = std::iter::once(rest)
                     .chain(rest.split_whitespace())
-                    .find_map(|f| fs::read_to_string(dir.join(f)).ok())
+                    // lint-allow(swallowed-error): each name is a guess, and a model without its colours still shows
+                    .find_map(|f| read(&dir.join(f)).ok())
                 {
-                    mtl(&t, &mut kd);
+                    mtl(&String::from_utf8_lossy(&t), &mut kd);
                 }
             }
             Some("usemtl") => cur = kd.get(l.trim_start()[6..].trim()).copied(),
@@ -540,18 +572,22 @@ fn ply(d: &[u8]) -> Result<Mesh, String> {
         at: 0,
         words: text.split_ascii_whitespace(),
     };
-    let mut m = Mesh::new(true, "");
+    let mut m = Mesh::up_z("");
     let normals = elems
         .iter()
         .any(|(e, _, p)| *e == "vertex" && p.iter().any(|p| p.0 == "nx"));
-    for (name, count, props) in &elems {
+    // an element with no properties reads nothing, so its count alone could loop for ever
+    for (name, count, props) in elems.iter().filter(|e| !e.2.is_empty()) {
         for _ in 0..*count {
             let (mut p, mut c, mut n) = ([0f32; 3], GREY, [0f32; 3]);
             for &(prop, ty, list) in props {
                 if let Some(count_ty) = list {
                     let k = r.val(count_ty)? as usize;
                     let f = (0..k)
-                        .map(|_| r.val(ty).map(|v| v as u32))
+                        .map(|_| match r.val(ty)? {
+                            v if (0.0..=u32::MAX as f64).contains(&v) => Ok(v as u32),
+                            v => Err(format!("bad PLY index {v}")),
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
                     if *name == "face" && prop.starts_with("vertex_ind") {
                         for k in 2..f.len() {
@@ -678,10 +714,11 @@ fn three_mf(f: impl Read + Seek) -> Result<Mesh, String> {
     }
     let root = root.unwrap_or_else(|| "/3d/3dmodel.model".to_string());
     let doc = models.get(&root).ok_or("3MF file has no 3D model")?;
-    let mut m = Mesh::new(true, doc.unit);
+    let mut m = Mesh::up_z(doc.unit);
+    let mut budget = NODES;
     for item in &doc.items {
         let path = item.path.as_deref().unwrap_or(&root);
-        add_object(&models, path, &item.id, item.t, &mut m, 0)?;
+        add_object(&models, path, &item.id, item.t, &mut m, 0, &mut budget)?;
     }
     Ok(m)
 }
@@ -809,7 +846,7 @@ fn model_3mf(r: impl std::io::BufRead) -> Result<Model, String> {
                 }
                 b"object" => {
                     if let Some(r) = obj.take() {
-                        model.objects.entry(r.id).or_insert(r.o); // the first of two with one id, as before
+                        model.objects.entry(r.id).or_insert(r.o); // a second object with the same id is ignored
                     }
                 }
                 _ => {}
@@ -886,10 +923,12 @@ fn add_object(
     t: [f32; 12],
     m: &mut Mesh,
     depth: u32,
+    budget: &mut u32,
 ) -> Result<(), String> {
     if depth > 16 {
         return Err("3MF parts nest too deep".into());
     }
+    *budget = budget.checked_sub(1).ok_or("3MF has too many parts")?;
     let obj = models
         .get(path)
         .ok_or_else(|| format!("3MF part {path} is missing"))?
@@ -900,9 +939,10 @@ fn add_object(
     m.pos.extend(obj.pos.iter().map(|&p| apply(&t, p)));
     m.col.extend(&obj.col);
     m.idx.extend(obj.idx.iter().map(|&i| base + i));
+    room(m)?;
     for c in &obj.parts {
         let p = c.path.as_deref().unwrap_or(path);
-        add_object(models, p, &c.id, then(&c.t, &t), m, depth + 1)?;
+        add_object(models, p, &c.id, then(&c.t, &t), m, depth + 1, budget)?;
     }
     Ok(())
 }
@@ -986,18 +1026,27 @@ fn gltf(d: &[u8], dir: &Path) -> Result<Mesh, String> {
             },
         })
         .collect::<Result<Vec<_>, String>>()?;
+    let mut unpacked = 0usize;
     let views = g
         .views()
-        .map(|v| view(&v, &bufs))
+        .map(|v| {
+            let b = view(&v, &bufs)?;
+            // each view is checked against its own packed bytes, but many views may share them
+            unpacked += if let Cow::Owned(o) = &b { o.len() } else { 0 };
+            match unpacked <= d.len().saturating_mul(128) {
+                true => Ok(b),
+                false => Err("meshopt data unpacks to far more than the file holds".to_string()),
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let scene = g
         .default_scene()
         .or_else(|| g.scenes().next())
         .ok_or("glTF file has no scene")?;
-    let mut m = Mesh::new(false, "m");
+    let mut m = Mesh::up_y("m");
     let mut budget = NODES;
     for n in scene.nodes() {
-        gltf_node(&n, &ID, &views, &mut m, &mut budget)?;
+        gltf_node(&n, &ID, &views, &mut m, &mut budget, 0)?;
     }
     Ok(m)
 }
@@ -1008,8 +1057,12 @@ fn gltf_node(
     views: &[Cow<[u8]>],
     m: &mut Mesh,
     budget: &mut u32,
+    depth: u32,
 ) -> Result<(), String> {
     *budget = budget.checked_sub(1).ok_or("glTF node tree is too big")?;
+    if depth > DEPTH {
+        return Err("glTF nodes nest too deep (is a node its own child?)".into());
+    }
     let c = n.transform().matrix(); // column-major 4x4
     let t = then(&std::array::from_fn(|i| c[i / 3][i % 3]), parent);
     let (turn, mirror) = normal_map(&t);
@@ -1056,9 +1109,10 @@ fn gltf_node(
             let [a, b, c] = tri.map(|i| base + i);
             m.idx.extend(if mirror { [a, c, b] } else { [a, b, c] });
         }
+        room(m)?;
     }
     for k in n.children() {
-        gltf_node(&k, &t, views, m, budget)?;
+        gltf_node(&k, &t, views, m, budget, depth + 1)?;
     }
     Ok(())
 }
@@ -1229,7 +1283,7 @@ fn off(s: &str) -> Result<Mesh, String> {
         head = lines.next().unwrap_or("").split_whitespace().collect();
     }
     let (nv, nf): (usize, usize) = (num(head.first().copied())?, num(head.get(1).copied())?);
-    let mut m = Mesh::new(false, "");
+    let mut m = Mesh::up_y("");
     // shortcut: colours (COFF) and binary OFF are not read; extra numbers on a line are skipped
     for l in lines.by_ref().take(nv) {
         m.pos.push(three(&mut l.split_whitespace())?);
@@ -1260,7 +1314,7 @@ fn amf(d: &[u8]) -> Result<Mesh, String> {
         String::from_utf8_lossy(d)
     };
     let doc = roxmltree::Document::parse(&xml).map_err(|e| format!("AMF: {e}"))?;
-    let mut m = Mesh::new(true, unit(doc.root_element().attribute("unit")));
+    let mut m = Mesh::up_z(unit(doc.root_element().attribute("unit")));
     let text = |n, tag| child(n, tag).and_then(|c| c.text());
     // shortcut: constellations (placed copies) and colours are not read
     for mesh in doc.descendants().filter(|n| n.has_tag_name("mesh")) {
@@ -1287,7 +1341,7 @@ fn three_ds(d: &[u8]) -> Result<Mesh, String> {
     if !d.starts_with(&[0x4d, 0x4d]) {
         return Err("not a 3DS file".into());
     }
-    let mut m = Mesh::new(true, "");
+    let mut m = Mesh::up_z("");
     chunks_3ds(d, &mut m, 0)?;
     Ok(m)
 }
@@ -1363,7 +1417,11 @@ fn dae(s: &str) -> Result<Mesh, String> {
         .into_iter()
         .find(|(f, _)| (meter - f).abs() < f * 1e-3)
         .map_or("", |u| u.1);
-    let mut m = Mesh::new(z_up, unit);
+    let mut m = Mesh {
+        z_up,
+        unit,
+        ..Default::default()
+    };
     let mut budget = NODES;
     let scene = doc
         .descendants()
@@ -1373,7 +1431,7 @@ fn dae(s: &str) -> Result<Mesh, String> {
     match scene {
         Some(sc) => {
             for n in sc.children().filter(|c| c.has_tag_name("node")) {
-                dae_node(n, &ID, &ids, &mut m, &mut budget)?;
+                dae_node(n, &ID, &ids, &mut m, &mut budget, 0)?;
             }
         }
         None => {
@@ -1401,8 +1459,12 @@ fn dae_node(
     ids: &Ids,
     m: &mut Mesh,
     budget: &mut u32,
+    depth: u32,
 ) -> Result<(), String> {
     *budget = budget.checked_sub(1).ok_or("Collada node tree is too big")?;
+    if depth > DEPTH {
+        return Err("Collada nodes nest too deep (is a node its own child?)".into());
+    }
     // the node's transforms in file order; the last one applies to the points first
     let mut t = *parent;
     for c in n.children().filter(|c| c.is_element()) {
@@ -1428,14 +1490,15 @@ fn dae_node(
             "instance_geometry" => {
                 if let Some(g) = link(ids, c, "url") {
                     dae_geometry(g, &t, ids, m)?;
+                    room(m)?;
                 }
             }
             "instance_node" => {
                 if let Some(k) = link(ids, c, "url") {
-                    dae_node(k, &t, ids, m, budget)?;
+                    dae_node(k, &t, ids, m, budget, depth + 1)?;
                 }
             }
-            "node" => dae_node(c, &t, ids, m, budget)?,
+            "node" => dae_node(c, &t, ids, m, budget, depth + 1)?,
             _ => {}
         }
     }
@@ -1604,6 +1667,15 @@ impl<'a> Vrml<'a> {
         self.toks.get(self.at).copied().unwrap_or("")
     }
 
+    /// A number token; SFInt32 values (SFImage pixels) may be hex.
+    fn parse_number(t: &str) -> Result<f32, String> {
+        let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X"));
+        match hex {
+            Some(h) => i64::from_str_radix(h, 16).map(|v| v as f32).map_err(|e| format!("VRML number {t}: {e}")),
+            None => t.parse().map_err(|e| format!("VRML number {t}: {e}")),
+        }
+    }
+
     fn number(t: &str) -> bool {
         t.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.'))
     }
@@ -1642,9 +1714,9 @@ impl<'a> Vrml<'a> {
             }
             t if Self::number(t) => {
                 let v = into.nums.entry(field.to_string()).or_default();
-                v.push(t.parse().unwrap_or(0.0));
+                v.push(Self::parse_number(t)?);
                 while Self::number(self.peek()) {
-                    v.push(self.next().parse().unwrap_or(0.0));
+                    v.push(Self::parse_number(self.next())?);
                 }
             }
             _ if self.peek() == "{" => {
@@ -1658,7 +1730,7 @@ impl<'a> Vrml<'a> {
         Ok(())
     }
 
-    /// `Kind { field value ... }`
+    /// Reads one node and its fields; None when the word is not followed by `{`, so not a node.
     fn node(&mut self, depth: u32) -> Result<Option<Rc<Vnode>>, String> {
         let kind = self.next();
         if self.next() != "{" {
@@ -1739,7 +1811,7 @@ fn x3d_node(e: roxmltree::Node, defs: &mut HashMap<String, Rc<Vnode>>, depth: u3
 }
 
 fn v_scene(root: &Vnode) -> Result<Mesh, String> {
-    let mut m = Mesh::new(false, "");
+    let mut m = Mesh::up_y("");
     let mut budget = NODES;
     v_walk(root, &ID, &mut m, &mut budget)?;
     Ok(m)
@@ -1773,7 +1845,10 @@ fn v_walk(n: &Vnode, t: &[f32; 12], m: &mut Mesh, budget: &mut u32) -> Result<()
                 v_walk(k, &t, m, budget)?;
             }
         }
-        "Shape" => v_shape(n, t, m)?,
+        "Shape" => {
+            v_shape(n, t, m)?;
+            room(m)?;
+        }
         "Switch" => {
             let i = get("whichChoice", &[-1.0])[0];
             if let Some(k) = n.kids.get(i as usize).filter(|_| i >= 0.0) {
@@ -1889,16 +1964,27 @@ fn scratch(ext: &str) -> PathBuf {
     ))
 }
 
+/// When converters must be done by, from CONVERT_SECS; None = no limit.
+fn deadline() -> Option<Instant> {
+    match CONVERT_SECS.load(Ordering::Relaxed) {
+        0 => None,
+        s => Some(Instant::now() + Duration::from_secs(s)),
+    }
+}
+
 /// Runs a converter that writes `out` and returns what it wrote, or the last line it printed on error.
-fn convert(mut cmd: Command, out: &Path, who: &str) -> Result<Vec<u8>, String> {
+fn convert(mut cmd: Command, out: &Path, who: &str, until: Option<Instant>) -> Result<Vec<u8>, String> {
     let log = out.with_extension("log");
-    let res = run(&mut cmd, out, &log, who);
+    let res = run(&mut cmd, out, &log, who, until);
+    // lint-allow(drop-call-result): a converter that failed may not have written them; a leftover is
+    // one file in the user's runtime folder or the sandbox's private /tmp
     let _ = fs::remove_file(out);
+    // lint-allow(drop-call-result): the same goes for the log
     let _ = fs::remove_file(&log);
     res
 }
 
-fn run(cmd: &mut Command, out: &Path, log: &Path, who: &str) -> Result<Vec<u8>, String> {
+fn run(cmd: &mut Command, out: &Path, log: &Path, who: &str, until: Option<Instant>) -> Result<Vec<u8>, String> {
     // a file, not a pipe: a chatty converter cannot fill it and stall
     let err = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let mut child = cmd
@@ -1907,21 +1993,21 @@ fn run(cmd: &mut Command, out: &Path, log: &Path, who: &str) -> Result<Vec<u8>, 
         .stderr(err)
         .spawn()
         .map_err(|e| format!("{who} did not start: {e}"))?;
-    let (limit, start) = (CONVERT_SECS.load(Ordering::Relaxed), Instant::now());
     let status = loop {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break s;
         }
-        if limit > 0 && start.elapsed() > Duration::from_secs(limit) {
+        if until.is_some_and(|u| Instant::now() > u) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("{who} took longer than {limit} s"));
+            return Err(format!("{who} took longer than {} s", CONVERT_SECS.load(Ordering::Relaxed)));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     match fs::read(out) {
         Ok(b) if status.success() => Ok(b),
         _ => {
+            // lint-allow(result-to-default): with no log to read, the message below says it could not convert
             let text = fs::read_to_string(log).unwrap_or_default();
             let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty());
             Err(format!("{who}: {}", last.unwrap_or("could not convert the file")))
@@ -1932,6 +2018,7 @@ fn run(cmd: &mut Command, out: &Path, log: &Path, who: &str) -> Result<Vec<u8>, 
 /// CAD and design files: SolidCraft's CLI writes a GLB (body colours kept) that we then read.
 fn cad(path: &Path) -> Result<Mesh, String> {
     let input = path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let until = deadline(); // the retry below shares the first run's time
     let run = |allow_errors: bool| {
         let out = scratch("glb");
         let mut cmd = Command::new("solidcraft-cli");
@@ -1939,12 +2026,12 @@ fn cad(path: &Path) -> Result<Mesh, String> {
         if allow_errors {
             cmd.arg("--allow-errors");
         }
-        convert(cmd, &out, "solidcraft-cli")
+        convert(cmd, &out, "solidcraft-cli", until)
     };
     let (bytes, note) = match run(false) {
         Ok(b) => (b, String::new()),
-        Err(e) if e.contains("did not start") => return Err(format!("CAD files open through SolidCraft, but {e}")),
-        Err(e) if e.contains("took longer") => return Err(e),
+        Err(e) if e.starts_with("solidcraft-cli did not start") => return Err(format!("CAD files open through SolidCraft, but {e}")),
+        Err(e) if e.starts_with("solidcraft-cli took longer") => return Err(e),
         // a design with a feature SolidCraft cannot rebuild still shows as far as it gets
         Err(e) => (run(true).map_err(|_| e.clone())?, format!("SolidCraft could not rebuild all of it: {e}")),
     };
@@ -1979,8 +2066,8 @@ bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', export_apply=True, 
     cmd.args(["--python-exit-code", "1", "--python-expr", PY, "--"])
         .arg(&input)
         .arg(&out);
-    let bytes = convert(cmd, &out, "Blender").map_err(|e| {
-        if e.contains("did not start") {
+    let bytes = convert(cmd, &out, "Blender", deadline()).map_err(|e| {
+        if e.starts_with("Blender did not start") {
             format!("FBX, .blend and Alembic files open through Blender, but {e}")
         } else {
             e
@@ -1991,6 +2078,7 @@ bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB', export_apply=True, 
 
 /// The preview picture SolidCraft saves inside a design file, if there is one.
 pub fn saved_preview(path: &Path) -> Option<Vec<u8>> {
+    // lint-allow(swallowed-error): no picture is the answer for any file that is not a readable zip
     let mut z = zip::ZipArchive::new(fs::File::open(path).ok()?).ok()?;
     let mut b = vec![];
     z.by_name("cache/thumbnail.png")
@@ -2014,7 +2102,7 @@ mod tests {
             [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
         ];
         let corner = |i: u32| [i & 1, i >> 1 & 1, i >> 2 & 1].map(|b| b as f32 * 2.0 + 10.0);
-        let mut m = Mesh::new(true, "mm");
+        let mut m = Mesh::up_z("mm");
         m.pos = faces.iter().flatten().map(|&i| corner(i)).collect();
         m.idx = (0..36).collect();
         let k = m.measure();
@@ -2033,7 +2121,7 @@ mod tests {
             [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
         ];
         let corner = |i: u32| [i & 1, i >> 1 & 1, i >> 2 & 1].map(|b| b as f32);
-        let mut m = Mesh::new(true, "mm");
+        let mut m = Mesh::up_z("mm");
         m.pos = faces.iter().flatten().map(|&i| corner(i)).collect();
         m.idx = (0..36).collect();
         assert_eq!(m.edge_lines().len(), 24, "the 12 cube edges, not the face diagonals");
@@ -2077,6 +2165,7 @@ mod tests {
                 .is_err(),
             "OBJ counts from 1"
         );
+        // lint-allow(fixed-temp-path): the process id makes it one folder per run; the test removes it
         let dir = std::env::temp_dir().join(format!("gyro-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("my parts.mtl"), "newmtl red\nKd 1 0 0\n").unwrap();
@@ -2092,7 +2181,7 @@ mod tests {
         // a cube from STL: 8 points, 3 faces at each, all corners 90° apart -> 24 vertices
         let v = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
         let q = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
-        let mut m = Mesh::new(true, "");
+        let mut m = Mesh::up_z("");
         for f in q {
             for t in [[f[0], f[1], f[2]], [f[0], f[2], f[3]]] {
                 m.pos.extend(t.map(|i| v[i]));
@@ -2104,7 +2193,7 @@ mod tests {
         assert!(m.nrm.iter().all(|n| n.iter().filter(|&&x| x != 0).count() == 1), "axis normals only");
         // two faces folded by 20°: the shared edge is smoothed, one normal between them
         let a = 20f32.to_radians();
-        let mut m = Mesh::new(false, "");
+        let mut m = Mesh::up_y("");
         m.pos = vec![[0., 0., 0.], [0., 1., 0.], [-1., 0., 0.], [a.cos(), 0., a.sin()]];
         m.idx = vec![0, 1, 2, 1, 0, 3];
         let m = finish(m).unwrap();
@@ -2338,5 +2427,59 @@ mod tests {
         let m = x3d(x).and_then(finish).unwrap();
         assert_eq!(m.idx.len(), 6 + 36);
         assert_eq!((m.min, m.max), ([-1., -1., -1.], [11., 1., 1.]));
+    }
+
+    #[test]
+    fn crafted_files_fail_cleanly_and_quickly() {
+        // a node that is its own child overflowed the stack, which aborts the process
+        let json = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[0]}]}"#;
+        assert!(gltf(&glb(json, &[]), Path::new(".")).err().unwrap().contains("nest too deep"));
+        let dae_text = r##"<COLLADA><library_visual_scenes><visual_scene id="vs"><node id="a"><instance_node url="#a"/></node></visual_scene></library_visual_scenes><scene><instance_visual_scene url="#vs"/></scene></COLLADA>"##;
+        assert!(dae(dae_text).err().unwrap().contains("nest too deep"));
+        // 3MF objects of 10 parts each, 8 levels deep: 10^8 visits from a tiny file
+        let ns = r#"xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02""#;
+        let objs: String = (0..8)
+            .map(|i| format!(r#"<object id="{i}"><components>{}</components></object>"#, format!(r#"<component objectid="{}"/>"#, i + 1).repeat(10)))
+            .collect();
+        let model = format!(r#"<model {ns}><resources>{objs}<object id="8"/></resources><build><item objectid="0"/></build></model>"#);
+        let m = three_mf(zip_3mf(&[("3D/3dmodel.model", model)]));
+        assert!(m.err().unwrap().contains("too many parts"));
+        // a PLY element with no properties read nothing, so its count alone looped for ever
+        let m = ply(b"ply\nformat ascii 1.0\nelement vertex 99999999999999\nend_header\n").unwrap();
+        assert!(m.pos.is_empty());
+        let neg = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 -1\n";
+        assert!(ply(neg).err().unwrap().contains("bad PLY index"), "a negative index was read as 0");
+        // 2^32 + 1 wrapped to vertex 0
+        let o = obj("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4294967298\n", Path::new("."));
+        assert!(o.err().unwrap().contains("bad face"));
+        // a file a model names may be a device that never ends
+        assert!(read(Path::new("/dev/zero")).err().unwrap().contains("not a file"));
+        let o = obj("mtllib /dev/zero\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", Path::new("."));
+        assert_eq!(o.and_then(finish).unwrap().idx.len(), 3);
+    }
+
+    #[test]
+    fn stl_padded_binary_and_points_that_are_not_numbers() {
+        let mut b = b"solid but binary".to_vec();
+        b.resize(80, 0);
+        b.extend(1u32.to_le_bytes());
+        b.extend([0u8; 12]);
+        for v in [0f32, 0., 0., 1., 0., 0., 0., 2., 0.] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend([0u8; 2]);
+        let mut padded = b.clone();
+        padded.extend([0u8; 16]); // some exporters pad the end
+        assert_eq!(stl(&padded).and_then(finish).unwrap().size(), [1., 2., 0.]);
+        // one inf made the whole frame NaN, so nothing was drawn
+        b[84 + 12..84 + 16].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(stl(&b).and_then(finish).err().unwrap().contains("not a finite number"));
+    }
+
+    #[test]
+    fn vrml_hex_numbers_are_read() {
+        assert_eq!(Vrml::parse_number("0xFF0000"), Ok(16711680.0));
+        assert_eq!(Vrml::parse_number("-1.5e1"), Ok(-15.0));
+        assert!(Vrml::parse_number("1.2.3").is_err());
     }
 }
