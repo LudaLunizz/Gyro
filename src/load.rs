@@ -219,7 +219,7 @@ fn read_any(path: &Path) -> Result<Mesh, String> {
             Err(e) if e == DRACO => blender(path).map_err(|b| format!("{e}, and Blender could not unpack it: {b}")),
             m => m,
         },
-        "3mf" => three_mf(fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?),
+        "3mf" => three_mf(fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?, Some(dir)),
         "off" => off(&text(path)?),
         "amf" => amf(&read(path)?),
         "3ds" => three_ds(&read(path)?),
@@ -712,7 +712,8 @@ fn unit(s: Option<&str>) -> &'static str {
     }
 }
 
-fn three_mf(f: impl Read + Seek) -> Result<Mesh, String> {
+/// `dir`: the file's folder, where Bambu Studio's autosaves keep their parts as loose files.
+fn three_mf(f: impl Read + Seek, dir: Option<&Path>) -> Result<Mesh, String> {
     let mut z = zip::ZipArchive::new(f).map_err(|e| format!("3MF: {e}"))?;
     let (mut models, mut root) = (HashMap::new(), None);
     for i in 0..z.len() {
@@ -735,6 +736,9 @@ fn three_mf(f: impl Read + Seek) -> Result<Mesh, String> {
         }
     }
     let root = root.unwrap_or_else(|| "/3d/3dmodel.model".to_string());
+    if let Some(dir) = dir {
+        loose_parts(dir, &mut models)?;
+    }
     let doc = models.get(&root).ok_or("3MF file has no 3D model")?;
     let mut m = Mesh::up_z(doc.unit);
     let mut budget = NODES;
@@ -743,6 +747,50 @@ fn three_mf(f: impl Read + Seek) -> Result<Mesh, String> {
         add_object(&models, path, &item.id, item.t, &mut m, 0, &mut budget)?;
     }
     Ok(m)
+}
+
+/// Adds the parts the 3MF names but does not hold, from files beside it, matched without case.
+fn loose_parts(dir: &Path, models: &mut HashMap<String, Model>) -> Result<(), String> {
+    loop {
+        let named = models.values().flat_map(|m| {
+            let parts = m.objects.values().flat_map(|o| &o.parts);
+            m.items.iter().chain(parts).filter_map(|p| p.path.clone())
+        });
+        let missing: Vec<String> = named.filter(|p| !models.contains_key(p)).collect();
+        let mut found = false;
+        for name in missing {
+            let mut at = dir.to_path_buf();
+            for step in name.split('/').filter(|s| !s.is_empty()) {
+                // lint-allow(swallowed-error): an unreadable folder is a part not found, reported where it is used
+                let e = fs::read_dir(&at).ok().and_then(|mut d| {
+                    d.find_map(|e| e.ok().filter(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(step)))
+                });
+                match e {
+                    Some(e) => at = e.path(),
+                    None => break,
+                }
+            }
+            if at != dir && at.is_file() && part_name(&at.strip_prefix(dir).unwrap_or(&at).to_string_lossy()) == name {
+                let bytes = read(&at)?;
+                let m = if bytes.starts_with(b"PK") {
+                    // Bambu zips each loose part on its own, under the same name
+                    let mut z = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).map_err(|e| format!("3MF {name}: {e}"))?;
+                    let i = (0..z.len())
+                        .find(|&i| z.name_for_index(i).is_some_and(|n| n.is_ok_and(|n| part_name(&n) == name)))
+                        .ok_or_else(|| format!("3MF part {name} is missing"))?;
+                    let e = z.by_index(i).map_err(|e| format!("3MF {name}: {e}"))?;
+                    model_3mf(std::io::BufReader::new(e.take(1 << 31)))
+                } else {
+                    model_3mf(&bytes[..])
+                };
+                models.insert(name.clone(), m.map_err(|e| format!("3MF {name}: {e}"))?);
+                found = true;
+            }
+        }
+        if !found {
+            return Ok(());
+        }
+    }
 }
 
 /// One .model part of a 3MF: its objects, each in its own frame, and what the build places.
@@ -1036,7 +1084,11 @@ fn normal_map(t: &[f32; 12]) -> ([[f32; 3]; 3], bool) {
 fn gltf(d: &[u8], dir: &Path) -> Result<Mesh, String> {
     // no validation: it rejects good files over parts Gyro never reads (texture extensions,
     // custom attributes); indices into the file are checked where they are used
-    let g = gltf::Gltf::from_slice_without_validation(d).map_err(|e| format!("glTF: {e}"))?;
+    let g = gltf::Gltf::from_slice_without_validation(d).map_err(|e| match e.to_string() {
+        // the gltf crate wants `nodes` in every scene; a scene without it is empty
+        e if e.contains("missing field `nodes`") => "this glTF has an empty scene: no model in it".to_string(),
+        e => format!("glTF: {e}"),
+    })?;
     if g.extensions_required().any(|x| x == "KHR_draco_mesh_compression") {
         return Err(DRACO.into());
     }
@@ -2317,9 +2369,21 @@ mod tests {
                 format!(r#"<model {ns}><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>"#),
             ),
         ];
-        let m = three_mf(zip_3mf(&files)).and_then(finish).unwrap();
+        let m = three_mf(zip_3mf(&files), None).and_then(finish).unwrap();
         assert_eq!(m.pos, [[10., 5., 0.], [10., 6., 0.], [9., 5., 0.]]);
         assert_eq!((m.idx.as_slice(), m.unit), (&[0, 1, 2][..], "mm"));
+        // a Bambu autosave: the part lies beside the file, in a folder of other case, plain or zipped
+        // lint-allow(fixed-temp-path): the process id makes it one folder per run; the test removes it
+        let dir = std::env::temp_dir().join(format!("gyro-loose-{}", std::process::id()));
+        fs::create_dir_all(dir.join("3d/objects")).unwrap();
+        let part = dir.join("3d/objects/PART.model");
+        for body in [files[2].1.as_bytes().to_vec(), zip_3mf(&files[2..]).into_inner()] {
+            fs::write(&part, body).unwrap();
+            let m = three_mf(zip_3mf(&files[..2]), Some(&dir)).and_then(finish).unwrap();
+            assert_eq!(m.pos, [[10., 5., 0.], [10., 6., 0.], [9., 5., 0.]]);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(three_mf(zip_3mf(&files[..2]), None).is_err_and(|e| e.contains("missing")));
     }
 
     fn zip_3mf(files: &[(&str, String)]) -> std::io::Cursor<Vec<u8>> {
@@ -2343,7 +2407,7 @@ mod tests {
             <object id="3" pid="1" pindex="0"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/><vertex x="1" y="1" z="0"/></vertices>
             <triangles><triangle v1="0" v2="1" v3="2"/><triangle v1="1" v2="3" v3="2" pid="2" p1="0"/><triangle v1="0" v2="2" v3="3" p1="1" p2="0" p3="1"/><triangle v1="3" v2="1" v3="0" pid="2" p1="1"/></triangles></mesh></object>
             </resources><build><item objectid="3"/></build></model>"##;
-        let m = three_mf(zip_3mf(&[("3D/3dmodel.model", model.to_string())])).unwrap();
+        let m = three_mf(zip_3mf(&[("3D/3dmodel.model", model.to_string())]), None).unwrap();
         let (r, g, b, w) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255; 4]);
         let corners: Vec<_> = m.idx.iter().map(|&i| m.col[i as usize]).collect();
         assert_eq!(corners, [r, r, r, g, g, g, b, r, b, w, w, w]);
@@ -2494,7 +2558,7 @@ mod tests {
             .map(|i| format!(r#"<object id="{i}"><components>{}</components></object>"#, format!(r#"<component objectid="{}"/>"#, i + 1).repeat(10)))
             .collect();
         let model = format!(r#"<model {ns}><resources>{objs}<object id="8"/></resources><build><item objectid="0"/></build></model>"#);
-        let m = three_mf(zip_3mf(&[("3D/3dmodel.model", model)]));
+        let m = three_mf(zip_3mf(&[("3D/3dmodel.model", model)]), None);
         assert!(m.err().unwrap().contains("too many parts"));
         // a PLY element with no properties read nothing, so its count alone looped for ever
         let m = ply(b"ply\nformat ascii 1.0\nelement vertex 99999999999999\nend_header\n").unwrap();
@@ -2560,5 +2624,7 @@ mod tests {
         assert_eq!(ply.idx.len(), 6);
         assert!(z(&ply.idx[..3]) * z(&ply.idx[3..]) > 0.0);
         assert_eq!(gltf(br#"{"asset": {"version": "2.0"}, "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}], "bufferViews": [{"buffer": 0, "byteLength": 36}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}], "nodes": [{"mesh": 0}]}"#, Path::new(".")).unwrap().idx.len(), 3);
+        let empty = gltf(br#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{}]}"#, Path::new("."));
+        assert!(empty.is_err_and(|e| e.contains("empty scene")));
     }
 }
