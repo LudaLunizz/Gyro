@@ -18,6 +18,7 @@ Colours shown: PLY vertex colours, OBJ/MTL, glTF materials, 3MF colour groups an
     gyro FOLDER                        show every 3D file in the folder as a tile (the folder view)
     gyro --check FILE...               read files without a window; prints triangles, size, volume and area, exit 1 if one fails
     gyro --thumbnail FILE OUT.png N    write an N×N picture of the model (what Files uses)
+    gyro --help, gyro --version        print the usage or the version
 
 Mouse: drag to turn, right- or middle-drag to move, scroll to zoom, double-click to reset the view.
 
