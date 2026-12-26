@@ -212,7 +212,7 @@ fn read_any(path: &Path) -> Result<Mesh, String> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let mesh = match ext.as_str() {
         "stl" => stl(&read(path)?),
-        "obj" => obj(&String::from_utf8_lossy(&read(path)?), dir),
+        "obj" => obj(&text(path)?, dir),
         "ply" => ply(&read(path)?),
         // Gyro has no Draco decoder; Blender has one
         "glb" | "gltf" => match gltf(&read(path)?, dir) {
@@ -220,17 +220,23 @@ fn read_any(path: &Path) -> Result<Mesh, String> {
             m => m,
         },
         "3mf" => three_mf(fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?),
-        "off" => off(&String::from_utf8_lossy(&read(path)?)),
+        "off" => off(&text(path)?),
         "amf" => amf(&read(path)?),
         "3ds" => three_ds(&read(path)?),
-        "dae" => dae(&String::from_utf8_lossy(&read(path)?)),
-        "wrl" => vrml(&String::from_utf8_lossy(&read(path)?)),
-        "x3d" => x3d(&String::from_utf8_lossy(&read(path)?)),
+        "dae" => dae(&text(path)?),
+        "wrl" => vrml(&text(path)?),
+        "x3d" => x3d(&text(path)?),
         e if CAD.contains(&e) => cad(path),
         e if BLENDER.contains(&e) => blender(path),
         _ => Err(format!("Gyro does not know .{ext} files")),
     }?;
     finish(mesh)
+}
+
+/// A text file without the byte order mark some Windows tools write first.
+fn text(p: &Path) -> Result<String, String> {
+    let s = String::from_utf8_lossy(&read(p)?).into_owned();
+    Ok(s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s))
 }
 
 /// A regular file's bytes: a file a model names (mtllib, a glTF buffer) may be /dev/zero or a FIFO.
@@ -269,6 +275,11 @@ fn finish(mut m: Mesh) -> Result<Mesh, String> {
         for ((lo, hi), v) in m.min.iter_mut().zip(&mut m.max).zip(p) {
             (*lo, *hi) = (lo.min(*v), hi.max(*v));
         }
+    }
+    // points near the float limit overflow the size, and the frame with it
+    let centre = [0, 1, 2].map(|a| (m.min[a] + m.max[a]) / 2.0);
+    if m.size().iter().chain(&centre).any(|v| !v.is_finite()) {
+        return Err("broken file: the model is too big to show".into());
     }
     Ok(m)
 }
@@ -397,7 +408,7 @@ fn stl(d: &[u8]) -> Result<Mesh, String> {
         let mut pos = vec![];
         for l in String::from_utf8_lossy(d).lines() {
             let mut w = l.split_whitespace();
-            if w.next() == Some("vertex") {
+            if w.next().is_some_and(|x| x.eq_ignore_ascii_case("vertex")) {
                 pos.push(three(&mut w)?);
             }
         }
@@ -405,7 +416,10 @@ fn stl(d: &[u8]) -> Result<Mesh, String> {
     };
     // binary files may start with "solid" too, so an exact binary size wins, and a binary file
     // padded at the end is one whose text has no points
-    let text = match d.starts_with(b"solid") && d.len() != 84 + 50 * n {
+    // some exporters write a BOM, leading blanks or "SOLID"
+    let head = d.strip_prefix(b"\xef\xbb\xbf").unwrap_or(d).trim_ascii_start();
+    let solid = head.get(..5).is_some_and(|h| h.eq_ignore_ascii_case(b"solid"));
+    let text = match solid && d.len() != 84 + 50 * n {
         true => match text() {
             Ok(p) if p.is_empty() && n > 0 && d.len() > 84 + 50 * n => None,
             Err(_) if n > 0 && d.len() > 84 + 50 * n => None,
@@ -488,7 +502,7 @@ fn obj(s: &str, dir: &Path) -> Result<Mesh, String> {
                     // lint-allow(swallowed-error): each name is a guess, and a model without its colours still shows
                     .find_map(|f| read(&dir.join(f)).ok())
                 {
-                    mtl(&String::from_utf8_lossy(&t), &mut kd);
+                    mtl(String::from_utf8_lossy(&t).trim_start_matches('\u{feff}'), &mut kd);
                 }
             }
             Some("usemtl") => cur = kd.get(l.trim_start()[6..].trim()).copied(),
@@ -534,11 +548,9 @@ fn ply(d: &[u8]) -> Result<Mesh, String> {
         .position(|&b| b == b'\n')
         .map_or(d.len(), |i| end + i + 1)..];
     let mut big = None; // None = text, Some(true) = big-endian binary
+    let head = String::from_utf8_lossy(&d[..end]); // comments may be Latin-1
     let mut elems: Vec<(&str, usize, Vec<Prop>)> = vec![]; // name, count, properties
-    for l in std::str::from_utf8(&d[..end])
-        .map_err(|_| "bad PLY header")?
-        .lines()
-    {
+    for l in head.lines() {
         match l.split_whitespace().collect::<Vec<_>>()[..] {
             ["format", f, ..] => big = (f != "ascii").then_some(f == "binary_big_endian"),
             ["element", name, n] => elems.push((
@@ -583,15 +595,25 @@ fn ply(d: &[u8]) -> Result<Mesh, String> {
             for &(prop, ty, list) in props {
                 if let Some(count_ty) = list {
                     let k = r.val(count_ty)? as usize;
+                    let strips = *name == "tristrips";
                     let f = (0..k)
                         .map(|_| match r.val(ty)? {
                             v if (0.0..=u32::MAX as f64).contains(&v) => Ok(v as u32),
+                            -1.0 if strips => Ok(u32::MAX), // ends a strip
                             v => Err(format!("bad PLY index {v}")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     if *name == "face" && prop.starts_with("vertex_ind") {
                         for k in 2..f.len() {
                             m.idx.extend([f[0], f[k - 1], f[k]]);
+                        }
+                    }
+                    if strips && prop.starts_with("vertex_ind") {
+                        for s in f.split(|&i| i == u32::MAX) {
+                            for (k, t) in s.windows(3).enumerate() {
+                                // every other triangle of a strip turns the other way
+                                m.idx.extend(if k % 2 == 0 { [t[0], t[1], t[2]] } else { [t[1], t[0], t[2]] });
+                            }
                         }
                     }
                 } else {
@@ -938,7 +960,10 @@ fn add_object(
     let base = m.pos.len() as u32;
     m.pos.extend(obj.pos.iter().map(|&p| apply(&t, p)));
     m.col.extend(&obj.col);
-    m.idx.extend(obj.idx.iter().map(|&i| base + i));
+    let flip = normal_map(&t).1; // a mirrored part would come out inside out
+    for &[a, b, c] in obj.idx.as_chunks::<3>().0 {
+        m.idx.extend(if flip { [a, c, b] } else { [a, b, c] }.map(|i| base + i));
+    }
     room(m)?;
     for c in &obj.parts {
         let p = c.path.as_deref().unwrap_or(path);
@@ -1039,13 +1064,18 @@ fn gltf(d: &[u8], dir: &Path) -> Result<Mesh, String> {
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let scene = g
-        .default_scene()
-        .or_else(|| g.scenes().next())
-        .ok_or("glTF file has no scene")?;
+    // a file without scenes (the spec allows it) shows the nodes that are no one's child
+    let roots: Vec<gltf::Node> = match g.default_scene().or_else(|| g.scenes().next()) {
+        Some(scene) => scene.nodes().collect(),
+        None => {
+            let kids: std::collections::HashSet<usize> =
+                g.nodes().flat_map(|n| n.children().map(|c| c.index())).collect();
+            g.nodes().filter(|n| !kids.contains(&n.index())).collect()
+        }
+    };
     let mut m = Mesh::up_y("m");
     let mut budget = NODES;
-    for n in scene.nodes() {
+    for n in roots {
         gltf_node(&n, &ID, &views, &mut m, &mut budget, 0)?;
     }
     Ok(m)
@@ -1493,6 +1523,24 @@ fn dae_node(
                     room(m)?;
                 }
             }
+            // a skinned model (characters): its mesh as it was bound, without the bones' pose
+            "instance_controller" => {
+                let skin = link(ids, c, "url").and_then(|k| child(k, "skin"));
+                if let Some((s, g)) = skin.and_then(|s| Some((s, link(ids, s, "source")?))) {
+                    let v: Vec<f32> = child(s, "bind_shape_matrix")
+                        .and_then(|b| b.text())
+                        .unwrap_or("")
+                        .split_ascii_whitespace()
+                        .filter_map(|x| x.parse().ok())
+                        .collect();
+                    let bind = match v[..] {
+                        [a, b, c, d, e, f, g, h, i, j, k, l, ..] => [a, e, i, b, f, j, c, g, k, d, h, l],
+                        _ => ID,
+                    };
+                    dae_geometry(g, &then(&bind, &t), ids, m)?;
+                    room(m)?;
+                }
+            }
             "instance_node" => {
                 if let Some(k) = link(ids, c, "url") {
                     dae_node(k, &t, ids, m, budget, depth + 1)?;
@@ -1535,6 +1583,7 @@ fn dae_geometry(g: roxmltree::Node, t: &[f32; 12], ids: &Ids, m: &mut Mesh) -> R
         m.pos.push(apply(t, [p[0], p[1], p[2]]));
     }
     let n = m.pos.len() as u32 - base;
+    let flip = normal_map(t).1;
     let ints = |e: Option<roxmltree::Node>| {
         e.and_then(|e| e.text())
             .unwrap_or("")
@@ -1582,7 +1631,8 @@ fn dae_geometry(g: roxmltree::Node, t: &[f32; 12], ids: &Ids, m: &mut Mesh) -> R
                 return Err("broken Collada file: a face uses a point that is not there".into());
             }
             for j in 2..f.len() {
-                m.idx.extend([base + f[0], base + f[j - 1], base + f[j]]);
+                let (b, c) = if flip { (f[j], f[j - 1]) } else { (f[j - 1], f[j]) };
+                m.idx.extend([base + f[0], base + b, base + c]);
             }
         }
     }
@@ -1916,6 +1966,7 @@ fn v_shape(n: &Vnode, t: &[f32; 12], m: &mut Mesh) -> Result<(), String> {
         }
     };
     let base = m.pos.len() as u32;
+    let flip = normal_map(t).1;
     for p in &pts {
         m.pos.push(apply(t, *p));
         m.col.push(col);
@@ -1925,7 +1976,8 @@ fn v_shape(n: &Vnode, t: &[f32; 12], m: &mut Mesh) -> Result<(), String> {
             return Err("broken VRML/X3D file: a face uses a point that is not there".into());
         }
         for k in 2..f.len() {
-            m.idx.extend([base + f[0], base + f[k - 1], base + f[k]]);
+            let (b, c) = if flip { (f[k], f[k - 1]) } else { (f[k - 1], f[k]) };
+            m.idx.extend([base + f[0], base + b, base + c]);
         }
     }
     Ok(())
@@ -2481,5 +2533,32 @@ mod tests {
         assert_eq!(Vrml::parse_number("0xFF0000"), Ok(16711680.0));
         assert_eq!(Vrml::parse_number("-1.5e1"), Ok(-15.0));
         assert!(Vrml::parse_number("1.2.3").is_err());
+    }
+
+    #[test]
+    fn mirrored_and_skinned_collada_parts() {
+        // a cube, the same cube mirrored, and the cube again through a skin lifted 100 up
+        let m = dae(r##"<?xml version="1.0"?><COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1"><asset><unit meter="0.001"/><up_axis>Z_UP</up_axis></asset>
+<library_geometries><geometry id="g"><mesh><source id="p"><float_array id="pa" count="24">0 0 0 10 0 0 10 10 0 0 10 0 0 0 10 10 0 10 10 10 10 0 10 10</float_array><technique_common><accessor source="#pa" count="8" stride="3"/></technique_common></source><vertices id="v"><input semantic="POSITION" source="#p"/></vertices><triangles count="12"><input semantic="VERTEX" source="#v" offset="0"/><p>0 2 1 0 3 2 4 5 6 4 6 7 0 1 5 0 5 4 1 2 6 1 6 5 2 3 7 2 7 6 3 0 4 3 4 7</p></triangles></mesh></geometry></library_geometries><library_controllers><controller id="c"><skin source="#g"><bind_shape_matrix>1 0 0 0 0 1 0 0 0 0 1 100 0 0 0 1</bind_shape_matrix></skin></controller></library_controllers>
+<library_visual_scenes><visual_scene id="s"><node><instance_geometry url="#g"/></node><node><translate>50 0 0</translate><scale>-1 1 1</scale><instance_geometry url="#g"/></node><node><instance_controller url="#c"/></node></visual_scene></library_visual_scenes><scene><instance_visual_scene url="#s"/></scene></COLLADA>"##).and_then(finish).unwrap();
+        let v = m.measure();
+        assert_eq!((v.open_edges, v.volume.round()), (0, 3000.0));
+        assert_eq!(m.max[2], 110.0);
+    }
+
+    #[test]
+    fn text_quirks_bom_capitals_strips_and_no_scene() {
+        let tri = "facet normal 0 0 0\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n";
+        for head in ["\u{feff}solid x\n", "  solid x\n"] {
+            assert_eq!(stl(format!("{head}{tri}endsolid\n").as_bytes()).unwrap().pos.len(), 3);
+        }
+        assert_eq!(stl(format!("SOLID X\n{}ENDSOLID\n", tri.to_uppercase()).as_bytes()).unwrap().pos.len(), 3);
+        let ply = ply(b"ply\nformat ascii 1.0\ncomment \xe9t\xe9\nelement vertex 4\nproperty float x\nproperty float y\nproperty float z\n\
+            element tristrips 1\nproperty list int int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n5 0 1 2 3 -1\n").unwrap();
+        // both triangles of the strip face the same way
+        let z = |t: &[u32]| cross(sub(ply.pos[t[1] as usize], ply.pos[t[0] as usize]), sub(ply.pos[t[2] as usize], ply.pos[t[0] as usize]))[2];
+        assert_eq!(ply.idx.len(), 6);
+        assert!(z(&ply.idx[..3]) * z(&ply.idx[3..]) > 0.0);
+        assert_eq!(gltf(br#"{"asset": {"version": "2.0"}, "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}], "bufferViews": [{"buffer": 0, "byteLength": 36}], "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}], "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}], "nodes": [{"mesh": 0}]}"#, Path::new(".")).unwrap().idx.len(), 3);
     }
 }

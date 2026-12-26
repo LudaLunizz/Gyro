@@ -42,6 +42,19 @@ const VIEWS: [(Key, f32, f32); 4] = [
 
 fn main() -> eframe::Result {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // an unknown option would otherwise be taken for a file and open the window
+    if let Some(a) = args.first().and_then(|a| a.to_str())
+        && a.starts_with('-')
+        && !matches!(a, "--check" | "--thumbnail")
+        && !Path::new(a).exists()
+    {
+        if a == "--version" || a == "-V" {
+            println!("gyro {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        println!("usage: gyro [FILE | FOLDER]\n       gyro --check FILE...\n       gyro --thumbnail FILE OUT.png SIZE");
+        std::process::exit(if a == "--help" || a == "-h" { 0 } else { 2 });
+    }
     if args.first().is_some_and(|a| a.as_os_str() == "--check") {
         if args.len() < 2 {
             eprintln!("usage: gyro --check FILE...");
@@ -84,6 +97,8 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // a converter stuck on one file must not keep the spinner going for ever
+    load::CONVERT_SECS.store(600, Ordering::Relaxed);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Gyro")
@@ -320,6 +335,7 @@ impl Gyro {
     /// thread that reads one model at a time.
     fn open_folder(&mut self, ctx: &egui::Context, dir: PathBuf) {
         self.browsing = true;
+        self.error.clear(); // an old model's message is not about this folder
         let name = dir.file_name().unwrap_or(dir.as_os_str()).to_string_lossy();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} – Gyro")));
         if let Err(e) = std::fs::read_dir(&dir) {
@@ -342,9 +358,8 @@ impl Gyro {
         let (list, ctx) = (files.clone(), ctx.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        // shortcut: one worker with no time limit for converters (CONVERT_SECS is for the whole
-        // app), so pictures come one by one and a stuck SolidCraft or Blender run holds up the
-        // rest; upgrade to a few workers if big folders feel slow
+        // shortcut: one worker, so pictures come one by one and a stuck SolidCraft or Blender run
+        // holds up the rest until CONVERT_SECS; upgrade to a few workers if big folders feel slow
         std::thread::spawn(move || {
             for (i, f) in list.iter().enumerate() {
                 if stopped.load(Ordering::Relaxed) {
@@ -641,8 +656,8 @@ impl eframe::App for Gyro {
         if ctx.input(|i| i.key_pressed(Key::F)) {
             self.flip_folder(&ctx);
         }
-        // the model view's keys
-        if !self.browsing {
+        // the model view's keys; with Ctrl or Alt held they are someone else's shortcut
+        if !self.browsing && ctx.input(|i| !i.modifiers.ctrl && !i.modifiers.alt) {
             // ←/→: the 3D file before or after this one in its folder. Not while one is loading: a held
             // key would start a read (maybe a SolidCraft or Blender run) for every file it passes.
             let step = ctx.input(|i| {
@@ -726,7 +741,9 @@ impl eframe::App for Gyro {
                 let drawing = self.browsing && self.folder.as_ref().is_some_and(|f| f.pics.iter().any(Option::is_none));
                 if self.rx.is_some() || drawing {
                     ui.spinner();
-                } else if !self.error.is_empty() {
+                }
+                // a tile that failed to turn says so while the other pictures are still drawn
+                if self.rx.is_none() && !self.error.is_empty() {
                     let err = egui::RichText::new(&self.error).color(ui.visuals().error_fg_color);
                     ui.add(egui::Label::new(err).truncate()); // full text on hover
                 }
