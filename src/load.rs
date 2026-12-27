@@ -211,7 +211,9 @@ fn read_any(path: &Path) -> Result<Mesh, String> {
         .map_or("", |(_, e)| e)
         .to_ascii_lowercase();
     let dir = path.parent().unwrap_or(Path::new("."));
-    let mesh = match ext.as_str() {
+    // a reader missing from EXTS would open here but not in the folder view or the Open dialog
+    let known = if EXTS.contains(&ext.as_str()) { ext.as_str() } else { "" };
+    let mesh = match known {
         "stl" => stl(&read(path)?),
         "obj" => obj(&text(path)?, dir),
         "ply" => ply(&read(path)?),
@@ -2198,6 +2200,16 @@ pub fn saved_preview(path: &Path) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn every_listed_type_has_a_reader() {
+        // the converters' types are only listed, so they are not started here
+        assert!(CAD.iter().chain(&BLENDER).all(|e| EXTS.contains(e)));
+        for ext in EXTS.iter().filter(|e| !CAD.contains(e) && !BLENDER.contains(e)) {
+            let e = read_any(Path::new(&format!("/nonexistent/x.{ext}"))).err().unwrap();
+            assert!(!e.contains("does not know"), ".{ext}: {e}");
+        }
+    }
 
     #[test]
     fn measure_finds_volume_area_and_holes() {
