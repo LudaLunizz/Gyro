@@ -44,7 +44,8 @@ fn room(m: &Mesh) -> Result<(), String> {
     }
     Ok(())
 }
-/// Seconds a converter may run before it is stopped; 0 = no limit. The thumbnailer sets it.
+/// Seconds a converter may run before it is stopped; 0 = no limit. Set once at start: the app 600,
+/// the thumbnailer 120; --check leaves it at 0.
 pub static CONVERT_SECS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
