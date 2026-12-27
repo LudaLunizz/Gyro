@@ -132,6 +132,13 @@ fn thumbnail(src: &Path, out: &Path, size: &Path) -> Result<(), String> {
 /// The model drawn as the app first shows it, at most `size` pixels wide and high, on a clear
 /// background: for file-manager thumbnails and the folder view's tiles.
 fn picture(src: &Path, size: u32) -> Result<image::DynamicImage, String> {
+    // load guards its readers; the saved picture's zip and PNG reads and the drawing need it too,
+    // or one bad file stops the folder view's worker and its tiles wait forever
+    std::panic::catch_unwind(|| draw(src, size))
+        .unwrap_or_else(|_| Err("Gyro could not draw this file (it crashed)".into()))
+}
+
+fn draw(src: &Path, size: u32) -> Result<image::DynamicImage, String> {
     Ok(match load::load(src) {
         Ok(m) if m.note.is_empty() => render::thumbnail(&m, size).into(),
         // a design SolidCraft cannot (fully) rebuild here still has the picture SolidCraft saved with it
