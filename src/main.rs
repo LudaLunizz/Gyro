@@ -1609,4 +1609,22 @@ mod tests {
         assert_eq!(take(&mut rx), Some(None));
         assert!(rx.is_none());
     }
+
+    #[test]
+    fn the_shader_and_the_thumbnails_light_alike() {
+        // FS and render::light are written twice; a light retuned in one makes tiles jump when turned
+        // without render.rs's own tests, which call light() with the key light too
+        let cpu = include_str!("render.rs").split("#[cfg(test)]").next().unwrap();
+        for lit in [
+            "-0.5, 0.7, 0.55",
+            "0.8, 0.1, 0.45",
+            "0.2, 0.45, -0.9",
+            "0.10, 0.10, 0.11",
+            "0.24, 0.26, 0.30",
+            "1.0, 0.96, 0.9",
+            "0.30, 0.34, 0.40",
+        ] {
+            assert!(FS.contains(lit) && cpu.contains(lit), "{lit} is not in both lights");
+        }
+    }
 }
